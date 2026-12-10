@@ -52,10 +52,13 @@ impl Money {
         let step = stripe_step(self.currency.code());
         let scaled = i128::from(self.amount) * factor;
         if scaled % divisor != 0 || (scaled / divisor) % i128::from(step) != 0 {
+            let unit = Self {
+                amount: self.stripe_unit(),
+                ..self
+            };
             return Err(self.refused(format!(
-                "it takes {} in steps of {}; round it first with money.for_stripe(Rounding::HalfUp)",
-                self.currency,
-                self.stripe_unit()
+                "Stripe can't take {self}: it takes {} in steps of {unit}; round it first with money.for_stripe(Rounding::HalfUp)",
+                self.currency
             )));
         }
         super::fit(scaled / divisor)
@@ -92,10 +95,14 @@ impl Money {
         let (factor, divisor) = money.stripe_scale()?;
         let scaled = i128::from(amount) * divisor;
         if scaled % factor != 0 {
-            return Err(money.refused(format!(
-                "Stripe's amount {amount} isn't a whole number of {}'s minor units",
-                money.currency
-            )));
+            let code = money.currency;
+            return Err(Error::Stripe {
+                money: format!("{amount} {}", money.stripe_currency()),
+                reason: format!(
+                    "Stripe's {code} amount {amount} isn't a whole number of {code}: Stripe sends {code} times {factor}, so its amounts end in {}",
+                    "0".repeat(factor.ilog10() as usize)
+                ),
+            });
         }
         money.with(scaled / factor)
     }
@@ -161,7 +168,7 @@ impl Money {
     fn stripe_scale(self) -> Result<(i128, i128), Error> {
         if !self.currency.is_iso() {
             return Err(self.refused(format!(
-                "{} is the application's own currency, which Stripe doesn't know",
+                "Stripe can't take {self}: {} is the application's own currency, which Stripe doesn't know",
                 self.currency
             )));
         }

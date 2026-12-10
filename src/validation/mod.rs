@@ -16,7 +16,7 @@ use laravel::validation::__private::{Decoded, Project, ProjectContext, project_j
 use laravel::validation::{Field, InputValue, Message, RuleError, ValidationRule};
 
 use crate::money::ratio::Ratio;
-use crate::{Currency, Money};
+use crate::{Currency, Money, VisitorCurrency};
 
 /// The field is a currency code: ISO 4217's or one the application defined.
 ///
@@ -100,6 +100,7 @@ impl ValidationRule for CurrencyRule {
 enum Source {
     Field(String),
     Fixed(String),
+    Visitor,
 }
 
 /// The rule [`amount()`] makes.
@@ -131,6 +132,25 @@ impl AmountRule {
     #[must_use]
     pub fn currency(mut self, code: &str) -> Self {
         self.currency = Source::Fixed(code.to_owned());
+        self
+    }
+
+    /// Checks the amount in the visitor's currency, the one
+    /// [`VisitorCurrency`](crate::VisitorCurrency) gives the request, so a gift card in EUR on a
+    /// USD cart is a 422 that says so. It works on routes of the `web` and `api` groups.
+    ///
+    /// ```
+    /// use laravel_currency::{Money, rules};
+    ///
+    /// #[laravel::input]
+    /// pub struct ApplyGiftCard {
+    ///     #[validate(required, rules::amount().currency_of_visitor())]
+    ///     pub gift_card: Money,
+    /// }
+    /// ```
+    #[must_use]
+    pub fn currency_of_visitor(mut self) -> Self {
+        self.currency = Source::Visitor;
         self
     }
 
@@ -180,6 +200,12 @@ impl AmountRule {
                 .get(name)
                 .and_then(InputValue::as_str)
                 .and_then(|code| Currency::of(code).ok()),
+            Source::Visitor => Some(VisitorCurrency::current().ok_or_else(|| {
+                crate::Error::config(
+                    "currency_of_visitor",
+                    "rules::amount().currency_of_visitor() needs a request of the web or api group, where the package keeps the visitor's currency: use .currency(..) elsewhere.",
+                )
+            })?),
         };
         if value.is_object() {
             // A money object: minor units and a currency, which must be the one the rule names.
@@ -247,12 +273,18 @@ impl ValidationRule for AmountRule {
                 })
                 .transpose()
         };
+        // A limit shows as money, such as $10,000.00, or as written when it isn't money in the
+        // currency.
+        let shown = |text: &Option<String>| {
+            let text = text.as_deref().unwrap_or_default();
+            Money::of(text, currency).map_or_else(|_| text.to_owned(), Money::format)
+        };
         if let Some(min) = limit(&self.min)?
             && major.sub(&min).is_negative()
         {
             return Err(field.reject(
                 Message::new("The :attribute field must be at least :min.")
-                    .with("min", self.min.clone().unwrap_or_default()),
+                    .with("min", shown(&self.min)),
             ));
         }
         if let Some(max) = limit(&self.max)?
@@ -260,7 +292,7 @@ impl ValidationRule for AmountRule {
         {
             return Err(field.reject(
                 Message::new("The :attribute field must be at most :max.")
-                    .with("max", self.max.clone().unwrap_or_default()),
+                    .with("max", shown(&self.max)),
             ));
         }
         Ok(())

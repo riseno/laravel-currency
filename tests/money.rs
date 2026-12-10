@@ -40,6 +40,10 @@ async fn an_embedded_money_field_is_two_columns_with_typed_queries() {
             assert_eq!(count(Product::price.currency.eq(usd)).await, 1);
             assert_eq!(count(Product::price.eq(&money("49.00", "USD"))).await, 1);
             assert_eq!(count(Product::price.ne(&money("49.00", "USD"))).await, 1);
+            // A price list's base is in typed columns too, and the other prices once, as JSON.
+            assert_eq!(count(Product::prices.amount.gt(2000)).await, 1);
+            assert_eq!(count(Product::prices.currency.eq(usd)).await, 1);
+            assert_eq!(count(Product::prices.eq(&found.prices)).await, 1);
 
             let json = serde_json::to_value(&found).unwrap();
             assert_eq!(json["price"], json!({ "amount": 4900, "currency": "USD" }));
@@ -57,6 +61,23 @@ async fn an_embedded_money_field_is_two_columns_with_typed_queries() {
                 .unwrap()
                 .unwrap();
             assert_eq!(columns, (5900, "USD".to_owned()));
+            let prices = found.prices.set(money("50.00", "USD")).set(money("1800", "JPY"));
+            update!(product { prices }).await.unwrap();
+            let columns: (i64, String, String) = db::table("products")
+                .filter(col("id").eq(product.id))
+                .select(["prices_amount", "prices_currency", "prices_others"])
+                .first()
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                columns,
+                (
+                    5000,
+                    "USD".to_owned(),
+                    r#"[{"amount":4500,"currency":"EUR"},{"amount":1800,"currency":"JPY"}]"#.to_owned()
+                )
+            );
         })
         .await;
 }
@@ -71,18 +92,26 @@ async fn rows_with_lowercase_codes_load_and_unknown_codes_say_what_to_define() {
             db::table("products")
                 .insert(values! {
                     name: "Old", price_amount: 4900, price_currency: "usd",
-                    prices: "[]", created_at: now, updated_at: now,
+                    prices_amount: 4900, prices_currency: "usd",
+                    prices_others: r#"[{"amount":4500,"currency":"eur"}]"#,
+                    created_at: now, updated_at: now,
                 })
-                .await
-                .unwrap();
-            let error = Product::query().first().await.unwrap_err();
-            assert!(error.to_string().contains("at least one price"), "{error}");
-            db::table("products")
-                .update(values! { prices: r#"[{"amount":4900,"currency":"usd"}]"# })
                 .await
                 .unwrap();
             let old = Product::query().first().await.unwrap().unwrap();
             assert_eq!(old.price, money("49.00", "USD"));
+            assert_eq!(old.prices.base(), money("49.00", "USD"));
+            assert_eq!(old.prices.get("EUR"), Some(money("45.00", "EUR")));
+            db::table("products")
+                .update(values! { prices_others: "not a list" })
+                .await
+                .unwrap();
+            let error = Product::query().first().await.unwrap_err();
+            assert!(error.to_string().contains("prices_others"), "{error}");
+            db::table("products")
+                .update(values! { prices_others: "[]" })
+                .await
+                .unwrap();
 
             db::table("products")
                 .update(values! { price_currency: "XPT" })
@@ -224,6 +253,23 @@ async fn shown(VisitorCurrency(currency): VisitorCurrency) -> String {
     currency.code().to_owned()
 }
 
+async fn of_request(request: Request) -> String {
+    VisitorCurrency::of(&request).code().to_owned()
+}
+
+#[laravel::input]
+#[validate(anyone)]
+pub struct StoreGiftCard {
+    #[validate(required, rules::amount().currency_of_visitor())]
+    pub gift_card: Money,
+    #[validate(rules::amount().currency_of_visitor())]
+    pub top_up: Option<String>,
+}
+
+async fn gift_card(Valid(input): Valid<StoreGiftCard>) -> Json<Money> {
+    Json(input.gift_card)
+}
+
 async fn page() -> laravel::Result<String> {
     let price = money("1234.50", "EUR");
     Ok(view("test::price", data! { price => price })
@@ -244,7 +290,9 @@ fn routes(
                 route.post("/usd-refunds", usd_refund);
                 route.post("/charges", charge);
                 route.post("/donations", donation);
+                route.post("/gift-cards", gift_card);
                 route.get("/currency", shown);
+                route.get("/visitor", of_request);
             });
             routing.web(|route| {
                 route.get("/currency", shown);
@@ -317,11 +365,11 @@ async fn amounts_and_currencies_are_validated_with_messages_that_say_what_fits()
     app.post("/api/products")
         .json(json!({ "currency": "EUR", "price": "0.10" }))
         .await
-        .assert_invalid_messages(&[("price", "at least 0.50")]);
+        .assert_invalid_messages(&[("price", "at least €0.50.")]);
     app.post("/api/products")
         .json(json!({ "currency": "EUR", "price": "10000.01" }))
         .await
-        .assert_invalid_messages(&[("price", "at most 10000")]);
+        .assert_invalid_messages(&[("price", "at most €10,000.00.")]);
 
     // A money object, as the JSON of a model or event carries it.
     app.post("/api/refunds")
@@ -356,13 +404,13 @@ async fn money_objects_are_checked_in_the_currency_the_rule_names() {
     app.post("/api/usd-refunds")
         .json(json!({ "amount": { "amount": 50_001, "currency": "USD" } }))
         .await
-        .assert_invalid_messages(&[("amount", "at most 500")]);
+        .assert_invalid_messages(&[("amount", "at most $500.00.")]);
     // A key sent twice is checked as its last value, the one the field gets.
     app.post("/api/usd-refunds")
         .header("content-type", "application/json")
         .body(r#"{"amount": {"amount": 100, "amount": 100000000, "currency": "USD"}}"#)
         .await
-        .assert_invalid_messages(&[("amount", "at most 500")]);
+        .assert_invalid_messages(&[("amount", "at most $500.00.")]);
     // The sibling `currency` field names the money's currency too.
     app.post("/api/charges")
         .json(json!({ "currency": "USD", "total": { "amount": 4900, "currency": "JPY" } }))
@@ -495,4 +543,40 @@ async fn the_money_filter_formats_in_the_apps_locale_or_the_one_given() {
             assert_eq!(money("1234.50", "EUR").format(), "1\u{202f}234,50\u{a0}€")
         })
         .await;
+}
+
+/// Code that has the request, such as middleware or a `rules` hook, gets the visitor's currency
+/// as a handler does, and a rule can check money against it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rules_and_code_with_the_request_get_the_visitors_currency() {
+    let cluster = cluster_with(1, |builder, _| {
+        routes(builder).with_envs([("CURRENCY_SUPPORTED", "USD,EUR,JPY,CHF")])
+    })
+    .await;
+    let app = cluster.app();
+    assert_eq!(app.get("/api/visitor?currency=eur").await.text(), "EUR");
+    assert_eq!(
+        app.get("/api/visitor")
+            .header("cf-ipcountry", "CH")
+            .await
+            .text(),
+        "CHF"
+    );
+    assert_eq!(app.get("/api/visitor").await.text(), "USD");
+
+    // A EUR gift card on a USD visit is a 422 that says which, not a CurrencyMismatch later.
+    let card = |code: &str| json!({ "gift_card": { "amount": 500, "currency": code } });
+    app.post("/api/gift-cards")
+        .json(card("EUR"))
+        .await
+        .assert_invalid_messages(&[("gift_card", "must be in USD")]);
+    app.post("/api/gift-cards?currency=EUR")
+        .json(card("EUR"))
+        .await
+        .assert_ok();
+    app.post("/api/gift-cards")
+        .header("accept-language", "ja")
+        .json(json!({ "gift_card": { "amount": 500, "currency": "JPY" }, "top_up": "1.5" }))
+        .await
+        .assert_invalid_messages(&[("top_up", "at most 0 decimals in JPY")]);
 }

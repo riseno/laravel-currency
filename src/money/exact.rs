@@ -4,11 +4,11 @@ use super::ratio::Ratio;
 use super::{Currency, IntoCurrency, Money, Rounding, fit};
 use crate::Error;
 
-/// A number for money: an integer, decimal text such as `"0.0825"`, or a
-/// [`Decimal`]. Never a float, so `0.1` can't arrive as `0.1000000000000000055`.
+/// A number for money: an integer, decimal text such as `"0.0825"`, or a [`Decimal`]. Never a
+/// float, so `0.1` can't arrive as `0.1000000000000000055`.
 ///
-/// You don't name it: [`Money::of`], [`Money::multiply`] and [`Money::divide`] take anything that
-/// converts into it. Text that isn't a plain decimal is [`Error::InvalidNumber`] when the
+/// You don't name it: [`Money::of`], [`Money::multiply`] and [`Money::divide`] take anything
+/// that's [`IntoNumeric`]. Text that isn't a plain decimal is [`Error::InvalidNumber`] when the
 /// operation runs.
 ///
 /// ```
@@ -24,11 +24,42 @@ use crate::Error;
 #[derive(Clone, Debug)]
 pub struct Numeric(pub(crate) Result<Ratio, Error>);
 
+/// What money's constructors and arithmetic take as a number: `i8`..`i128`, `u8`..`u128`,
+/// `isize`, `usize`, `&str`, `String`, `&String`, `Decimal` and `&Decimal`. A float doesn't
+/// compile, with a message that says what to pass instead:
+///
+/// ```compile_fail
+/// let price = laravel_currency::Money::of(49.99_f64, "USD"); // pass "49.99"
+/// ```
+///
+/// ```
+/// fn price(amount: impl laravel_currency::IntoNumeric) -> laravel_currency::Money {
+///     laravel_currency::Money::of(amount, "USD").unwrap()
+/// }
+///
+/// assert_eq!(price("49.99"), price("49.99".parse::<laravel::numeric::Decimal>().unwrap()));
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` isn't a number money takes: pass decimal text such as \"49.99\", an integer, or a Decimal",
+    label = "money never takes a float",
+    note = "a float can't hold 49.99 exactly, so money takes the digits instead"
+)]
+pub trait IntoNumeric {
+    /// The number, or the reason it isn't one, which the operation returns.
+    fn into_numeric(self) -> Numeric;
+}
+
+impl IntoNumeric for Numeric {
+    fn into_numeric(self) -> Numeric {
+        self
+    }
+}
+
 macro_rules! integers {
     ($($kind:ty),+) => { $(
-        impl From<$kind> for Numeric {
-            fn from(value: $kind) -> Self {
-                Self(Ok(Ratio::int(value)))
+        impl IntoNumeric for $kind {
+            fn into_numeric(self) -> Numeric {
+                Numeric(Ok(Ratio::int(self)))
             }
         }
     )+ };
@@ -38,37 +69,37 @@ integers!(
     i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize
 );
 
-impl From<&str> for Numeric {
-    fn from(text: &str) -> Self {
-        Self(Ratio::parse(text).ok_or_else(|| Error::InvalidNumber {
-            text: text.to_owned(),
+impl IntoNumeric for &str {
+    fn into_numeric(self) -> Numeric {
+        Numeric(Ratio::parse(self).ok_or_else(|| Error::InvalidNumber {
+            text: self.to_owned(),
         }))
     }
 }
 
-impl From<String> for Numeric {
-    fn from(text: String) -> Self {
-        text.as_str().into()
+impl IntoNumeric for String {
+    fn into_numeric(self) -> Numeric {
+        self.as_str().into_numeric()
     }
 }
 
-impl From<&String> for Numeric {
-    fn from(text: &String) -> Self {
-        text.as_str().into()
+impl IntoNumeric for &String {
+    fn into_numeric(self) -> Numeric {
+        self.as_str().into_numeric()
     }
 }
 
-impl From<&Decimal> for Numeric {
-    fn from(decimal: &Decimal) -> Self {
-        Self(Ratio::decimal(decimal).ok_or_else(|| Error::InvalidNumber {
-            text: decimal.to_string(),
+impl IntoNumeric for &Decimal {
+    fn into_numeric(self) -> Numeric {
+        Numeric(Ratio::decimal(self).ok_or_else(|| Error::InvalidNumber {
+            text: self.to_string(),
         }))
     }
 }
 
-impl From<Decimal> for Numeric {
-    fn from(decimal: Decimal) -> Self {
-        (&decimal).into()
+impl IntoNumeric for Decimal {
+    fn into_numeric(self) -> Numeric {
+        (&self).into_numeric()
     }
 }
 
@@ -114,10 +145,10 @@ impl ExactMoney {
     /// # Errors
     ///
     /// [`Error::UnknownCurrency`]. A number that isn't one comes out of `round`.
-    pub fn of(amount: impl Into<Numeric>, currency: impl IntoCurrency) -> Result<Self, Error> {
+    pub fn of(amount: impl IntoNumeric, currency: impl IntoCurrency) -> Result<Self, Error> {
         let currency = currency.into_currency()?;
         let value = amount
-            .into()
+            .into_numeric()
             .0
             .map(|major| major.scale(i32::from(currency.decimals())));
         Ok(Self { value, currency })
@@ -192,8 +223,8 @@ impl ExactMoney {
     /// assert_eq!(tax.round(Rounding::HalfEven)?.to_string(), "1.65 USD");
     /// # Ok::<_, laravel_currency::Error>(())
     /// ```
-    pub fn multiply(mut self, factor: impl Into<Numeric>) -> Self {
-        let factor = factor.into().0;
+    pub fn multiply(mut self, factor: impl IntoNumeric) -> Self {
+        let factor = factor.into_numeric().0;
         self.value = self.value.and_then(|value| Ok(value.mul(&factor?)));
         self
     }
@@ -210,8 +241,8 @@ impl ExactMoney {
     /// assert_eq!(nothing.round(Rounding::HalfUp), Err(Error::DivisionByZero));
     /// # Ok::<_, Error>(())
     /// ```
-    pub fn divide(mut self, divisor: impl Into<Numeric>) -> Self {
-        let divisor = divisor.into().0;
+    pub fn divide(mut self, divisor: impl IntoNumeric) -> Self {
+        let divisor = divisor.into_numeric().0;
         self.value = self
             .value
             .and_then(|value| value.div(&divisor?).ok_or(Error::DivisionByZero));

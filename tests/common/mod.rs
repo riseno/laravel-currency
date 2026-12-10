@@ -28,6 +28,7 @@ pub struct Product {
     pub name: String,
     #[embed]
     pub price: Money,
+    #[embed]
     pub prices: Prices,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,

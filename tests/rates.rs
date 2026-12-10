@@ -5,13 +5,13 @@ mod common;
 
 use std::sync::{Arc, Mutex};
 
-use common::{TODAY, cluster, cluster_of, cluster_serving, ecb_rates, money};
+use common::{TODAY, cluster, cluster_of, cluster_serving, cluster_with, ecb_rates, money};
 use laravel::db::{self, col, values};
 use laravel::http::client;
 use laravel::numeric::Decimal;
 use laravel::testing::prelude::*;
-use laravel::time::ToSpan;
 use laravel::time::civil::{Date, date};
+use laravel::time::{Timestamp, ToSpan};
 use laravel_currency::{
     Currency, Error, ExchangeRate, FakeProvider, RateProvider, RateTable, Rounding,
 };
@@ -24,9 +24,12 @@ async fn stored_rates() -> Vec<(String, String, String, Decimal)> {
         .order_by("date")
         .order_by("quote")
         .select(["provider", "base", "quote", "rate"])
-        .get::<(String, String, String, Decimal)>()
+        .get::<(String, String, String, String)>()
         .await
         .unwrap()
+        .into_iter()
+        .map(|(provider, base, quote, rate)| (provider, base, quote, rate.parse().unwrap()))
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -318,7 +321,7 @@ async fn a_provider_that_fails_leaves_the_stored_rates_and_fails_the_command() {
         .command("currency:refresh --provider=nope")
         .await
         .assert_failed()
-        .assert_error_output_contains("isn't one of the application's providers");
+        .assert_error_output_contains("There's no `nope` rate provider");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -508,12 +511,12 @@ async fn cached_tables_only_speed_lookups_up() {
         .on(1, async || {
             let rate = ExchangeRate::find("EUR", "USD").on(TODAY).await.unwrap();
             assert_eq!(rate.value.to_string(), "1.0999");
-            let row: Option<Decimal> = db::table(TABLE)
+            let row: Option<String> = db::table(TABLE)
                 .filter(col("quote").eq("USD"))
                 .value("rate")
                 .await
                 .unwrap();
-            assert_eq!(row.unwrap().normalized().to_string(), "1.0999");
+            assert_eq!(row.unwrap(), "1.099900000000");
         })
         .await;
 }
@@ -694,4 +697,220 @@ async fn settings_that_break_lookups_or_send_the_fixer_key_in_the_clear_stop_the
     ];
     cluster.with_envs(&allowed).boot().await.unwrap();
     cluster.with_envs(&fixer).boot().await.unwrap();
+}
+
+/// Rates are stored as the provider sent them, to 12 decimals, on every database: SQLite's
+/// `decimal` is a float, which kept 15 significant digits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rates_keep_every_digit_on_every_database() {
+    let cluster = cluster(1).await;
+    let _ = cluster.rates.clone().rates(
+        TODAY,
+        "EUR",
+        [
+            ("IDR", "17312.453456789012"),
+            ("VND", "123456789012.123456789012"),
+        ],
+    );
+    cluster
+        .app()
+        .command("currency:refresh")
+        .await
+        .assert_successful();
+    cluster
+        .on(0, async || {
+            let value = |quote| async move {
+                ExchangeRate::find("EUR", quote)
+                    .await
+                    .unwrap()
+                    .value
+                    .to_string()
+            };
+            assert_eq!(value("IDR").await, "17312.453456789012");
+            assert_eq!(value("VND").await, "123456789012.123456789012");
+            let dong = money("1000000.00", "EUR")
+                .convert("VND", Rounding::HalfEven)
+                .await
+                .unwrap();
+            assert_eq!(dong.money, money("123456789012123457", "VND"));
+        })
+        .await;
+}
+
+/// A lookup that finds nothing names the providers it asked and the age it allowed, which are
+/// what to change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_rate_names_the_providers_asked_and_the_age_allowed() {
+    let cluster = cluster(1).await;
+    cluster
+        .on(0, async || {
+            let error = ExchangeRate::find("EUR", "USD")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("from fake"), "{error}");
+            assert!(error.contains("7 days before"), "{error}");
+            assert!(!error.contains("CURRENCY_PROVIDERS"), "{error}");
+        })
+        .await;
+    let app = cluster.with_envs(&[("CURRENCY_MAX_RATE_AGE", "0")]);
+    app.scope(async || {
+        let error = ExchangeRate::find("EUR", "USD")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("from ecb"), "{error}");
+        assert!(
+            error.contains("CURRENCY_MAX_RATE_AGE=0 allows no older rate"),
+            "{error}"
+        );
+        assert!(!error.contains("0 days"), "{error}");
+    })
+    .await;
+    // A provider the application doesn't have is told apart from those it has.
+    cluster
+        .app()
+        .command("currency:refresh --provider=nope")
+        .await
+        .assert_failed()
+        .assert_error_output_contains("use fake");
+}
+
+/// Settings with a typo stop the application and say which setting to fix, rather than run on
+/// something else: a default of XYZ would have shown the whole shop in dollars.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settings_with_a_typo_stop_the_application_and_name_the_setting() {
+    let cluster = cluster(1).await;
+    for (name, value) in [
+        ("CURRENCY_MAX_RATE_AGE", "3651"),
+        ("CURRENCY_DEFAULT", "XYZ"),
+        ("CURRENCY_SUPPORTED", "USD, XYZ"),
+        ("CURRENCY_LOCALE", "not a locale"),
+        ("CURRENCY_REFRESH", "hourlyy"),
+    ] {
+        let error = cluster
+            .with_envs(&[(name, value)])
+            .boot()
+            .await
+            .expect_err("booting should fail");
+        assert!(
+            matches!(Error::from_laravel(&error), Some(Error::Config { setting, .. }) if setting == name),
+            "{name}={value}: {error:?}"
+        );
+        let error = error.to_string();
+        assert!(error.contains(name), "{name}={value}: {error}");
+        assert!(!error.contains("rate provider"), "{name}={value}: {error}");
+    }
+    cluster
+        .with_envs(&[
+            ("CURRENCY_DEFAULT", "eur"),
+            ("CURRENCY_SUPPORTED", "usd, EUR"),
+            ("CURRENCY_LOCALE", "de_CH"),
+            ("CURRENCY_REFRESH", "*/30 * * * *"),
+        ])
+        .boot()
+        .await
+        .unwrap();
+}
+
+/// The refresh runs daily at 17:00 UTC, after the ECB publishes, on one server; or as often as
+/// `CURRENCY_REFRESH` says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_refresh_is_scheduled_daily_on_one_server_or_as_configured() {
+    let cluster = cluster(1).await;
+    let task = |app: &Application| {
+        let app = app.clone();
+        async move {
+            let listed = app.command("schedule:list --json").await;
+            let tasks: serde_json::Value = serde_json::from_str(listed.output()).unwrap();
+            let task = tasks
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|task| {
+                    task["command"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("currency:refresh")
+                })
+                .unwrap()
+                .clone();
+            (
+                task["expression"].as_str().unwrap().to_owned(),
+                task["on_one_server"].as_bool().unwrap(),
+            )
+        }
+    };
+    assert_eq!(task(cluster.app()).await, ("0 17 * * *".to_owned(), true));
+    for (setting, expression) in [
+        ("hourly", "0 * * * *"),
+        ("daily", "0 17 * * *"),
+        ("*/30 * * * *", "*/30 * * * *"),
+    ] {
+        let app = cluster.with_envs(&[("CURRENCY_REFRESH", setting)]);
+        assert_eq!(task(&app).await, (expression.to_owned(), true), "{setting}");
+    }
+}
+
+/// Every server runs the scheduler each minute; at 17:00 one of them refreshes, as they share a
+/// cache store, so the provider is called once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scheduled_refresh_runs_on_one_server_of_many() {
+    let cluster = cluster_with(4, |builder, _| builder.with_env("CACHE_STORE", "database")).await;
+    ecb_rates(&cluster.rates);
+    let five = "2026-12-10T17:00:00Z".parse::<Timestamp>().unwrap();
+    for app in &cluster.apps {
+        app.travel_to(five);
+    }
+    let runs: Vec<_> = cluster
+        .apps
+        .iter()
+        .cloned()
+        .map(|app| {
+            tokio::spawn(async move {
+                app.command("schedule:run").await.assert_successful();
+            })
+        })
+        .collect();
+    for run in runs {
+        run.await.expect("a scheduler panicked");
+    }
+    assert_eq!(cluster.rates.fetches(), 1);
+    cluster
+        .on(3, async || assert_eq!(stored_rates().await.len(), 5))
+        .await;
+}
+
+/// A test of an application set up as the README's Install says swaps its rate providers for a
+/// fake, and stores the fake's rates without a refresh or the clock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_test_fakes_the_rates_of_an_application_set_up_as_install_says() {
+    let cluster = cluster(1).await;
+    let app = cluster.with_envs(&[]);
+    let rates = ExchangeRate::fake(&app)
+        .rates(TODAY, "EUR", [("USD", "1.0855")])
+        .rates(date(2026, 12, 4), "EUR", [("USD", "1.0801")]);
+    app.scope(async || {
+        rates.store().await.unwrap();
+        let rate = ExchangeRate::find("EUR", "USD").await.unwrap();
+        assert_eq!(
+            (rate.value.to_string(), rate.provider.as_str()),
+            ("1.0855".into(), "fake")
+        );
+        let then = money("100", "EUR")
+            .convert("USD", Rounding::HalfUp)
+            .on(date(2026, 12, 6))
+            .await
+            .unwrap();
+        assert_eq!(then.money, money("108.01", "USD"));
+    })
+    .await;
+    assert_eq!(rates.fetches(), 0);
+    app.command("currency:refresh")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("fake: stored 1 rates for 2026-12-10.");
+    assert_eq!(rates.fetches(), 1);
+    rates.fail("503 Service Unavailable");
+    app.command("currency:refresh").await.assert_failed();
 }

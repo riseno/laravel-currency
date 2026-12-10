@@ -2,7 +2,7 @@
 
 Currencies, money and exchange rates for [Laravel Rust](https://laravel.com/rust): an exact
 `Money` type in integer minor units, model columns, JSON, validation, locale formatting, stored
-exchange rates refreshed safely on every server, price lists, the visitor's currency, and
+exchange rates refreshed safely across servers, price lists, the visitor's currency, and
 Stripe's amounts.
 
 ## At a glance
@@ -19,16 +19,17 @@ let net = total.exact().multiply("0.9").divide(7).round(Rounding::HalfEven)?; //
 
 price.format();                                // "$49.00" in CURRENCY_LOCALE
 price.format_locale("de-DE");                  // "49,00 $"
-// #[embed] price: Money is price_amount + price_currency; JSON {"amount":4900,"currency":"USD"}
-// MiniJinja: {{ product.price|money }}; validation: rules::amount(), rules::currency()
+// #[embed] total: Money is total_amount + total_currency; JSON {"amount":4900,"currency":"USD"}
+// MiniJinja: {{ order.total|money }}; validation: rules::amount(), rules::currency()
 
 let eur = price.convert("EUR", Rounding::HalfEven).await?;    // the stored rate, or Err(NoRate)
 println!("{} at {} ({}, {})", eur.money, eur.rate.value, eur.rate.provider, eur.rate.date);
 let rate = ExchangeRate::find("USD", "JPY").on(laravel::time::civil::date(2026, 12, 4)).await?;
-// currency:refresh fetches ECB, Open Exchange Rates or Fixer, daily, on every server at once
+// currency:refresh fetches ECB, Open Exchange Rates or Fixer daily (CURRENCY_REFRESH), on one server
 
-let shown = product.in_currency(visitor, Rounding::Up).await?; // its set price, else converted
+let shown = product.in_currency(visitor, Rounding::Up).await?; // #[embed] price: Prices: set, else converted
 // VisitorCurrency(visitor): ?currency=, the session, CF-IPCountry, Accept-Language, a default
+// tests: ExchangeRate::fake(&app).rates(today(), "EUR", [("USD", "1.0855")]).store().await?
 # #[cfg(feature = "stripe")]
 price.to_stripe_amount()?;                                    // with the `stripe` feature
 # Ok(()) }
@@ -53,7 +54,7 @@ price.to_stripe_amount()?;                                    // with the `strip
 ## Install
 
 Requirements: Rust 1.99 and `laravel-rust` 0.3.0. PostgreSQL, MySQL and SQLite all store money
-exactly, as integers.
+and rates exactly.
 
 ```toml
 [dependencies]
@@ -72,8 +73,10 @@ Register the provider, then run `migrate` and, once, `currency:refresh`:
 
 The provider adds the `currency_exchange_rates` table (its migration is named `0001_01_02_*`,
 so it runs after the framework's and before yours), the `currency:refresh` command, scheduled
-daily at 17:00, after the European Central Bank publishes, and with the `minijinja` feature the
-`money` filter. Run `schedule:run` every minute from cron, as for any scheduled task.
+daily at 17:00 UTC, after the European Central Bank publishes, and with the `minijinja` feature
+the `money` filter. Run `schedule:run` every minute from cron, as for any scheduled task. A
+setting with a typo, such as `CURRENCY_DEFAULT=EUE`, stops the application starting with an
+error that names it.
 
 ## Make money
 
@@ -92,9 +95,9 @@ assert_eq!(Money::of(1250, points)?.to_string(), "1250 PTS");
 ```
 
 `amount` is always the minor-unit integer: cents for USD, yen for JPY, fils for KWD. Every ISO
-4217 currency is known with its minor unit, in any case (`"usd"` too). Floats are never accepted;
-text with more decimals than the currency has, or that isn't a plain number, is an error that
-says what to do:
+4217 currency is known with its minor unit, in any case (`"usd"` too). A float doesn't compile
+(`Money::of(49.99, ..)` says to pass `"49.99"`); text with more decimals than the currency has,
+or that isn't a plain number, is an error that says what to do:
 
 ```rust
 use laravel_currency::{Error, Money};
@@ -104,8 +107,23 @@ assert!(matches!(Money::of("19,99", "EUR"), Err(Error::InvalidNumber { .. })));
 assert!(matches!(Money::of(1, "XYZ"), Err(Error::UnknownCurrency { .. })));
 ```
 
-Define your own currencies once at startup, before rows that use them are read, such as in
-`main` or a provider's `boot`.
+Define your own currencies in your application's `configure()`, before
+`Application::configure()`, so they exist before anything reads them: rows, settings such as
+`CURRENCY_SUPPORTED=USD,PTS`, and the tests, which build the application from the same
+`configure()`:
+
+```rust,no_run
+use laravel::Application;
+use laravel::foundation::ApplicationBuilder;
+use laravel_currency::Currency;
+
+pub fn configure() -> ApplicationBuilder {
+    Currency::define("PTS", 0).expect("PTS is a currency code");
+
+    Application::configure()
+    // .with_providers(..) and the rest
+}
+```
 
 ## Calculate
 
@@ -122,6 +140,10 @@ assert!(price.greater_than(Money::of("10", "USD")?)?);
 assert!(price.add(Money::of(1, "EUR")?).is_err());                        // CurrencyMismatch
 # Ok::<_, laravel_currency::Error>(())
 ```
+
+Use `times(n)` for a whole quantity, such as three tickets: it can't round, so it takes no
+`Rounding`. Use `multiply(factor, rounding)` for a rate, a discount or a tax, which can come out
+between two cents.
 
 Every operation is exact; one that can round takes a `Rounding`, from brick/money's ten modes
 (`Up`, `Down`, `Ceiling`, `Floor`, `HalfUp`, `HalfDown`, `HalfCeiling`, `HalfFloor`,
@@ -167,27 +189,25 @@ come from a request, round between steps rather than chaining as many as it send
 ```rust,no_run
 use laravel::model::{create, model};
 use laravel::time::Timestamp;
-use laravel_currency::{Money, Prices};
+use laravel_currency::Money;
 
 #[model]
-pub struct Product {
+pub struct Order {
     pub id: i64,
     #[embed]
-    pub price: Money,   // price_amount (a big integer of minor units) and price_currency
-    pub prices: Prices, // a JSON column, see "Keep a price per currency"
+    pub total: Money, // total_amount (a big integer of minor units) and total_currency
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
 
 # async fn example() -> laravel::Result<()> {
-let price = Money::of("49.00", "USD")?;
-let product = create!(Product { price, prices: (Prices::new(price)) }).await?;
-let dear = Product::query().filter(Product::price.amount.gt(10_000)).get().await?;
-let dollars = Product::query().filter(Product::price.currency.eq(price.currency)).get().await?;
+let order = create!(Order { total: (Money::of("49.00", "USD")?) }).await?;
+let large = Order::query().filter(Order::total.amount.gt(10_000)).get().await?;
+let dollars = Order::query().filter(Order::total.currency.eq(order.total.currency)).get().await?;
 # Ok(()) }
 ```
 
-In the migration, `table.money("price")` adds both columns (`MoneyBlueprint` is in the prelude):
+In the migration, `table.money("total")` adds both columns (`MoneyBlueprint` is in the prelude):
 
 ```rust,no_run
 use laravel::db::Transaction;
@@ -195,10 +215,9 @@ use laravel_currency::MoneyBlueprint;
 
 pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
-        .create("products", |table| {
+        .create("orders", |table| {
             table.id();
-            table.money("price");
-            table.json("prices");
+            table.money("total");
             table.timestamps();
         })
         .await
@@ -207,7 +226,8 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
 
 Money serializes as `{"amount": 4900, "currency": "USD"}`, so a model's JSON, an event's and
 an API's carry one number, the same one the column and Stripe hold. A currency column is read in
-any case, and a code that isn't a currency fails to load with an error that names it.
+any case, and a code that isn't a currency fails to load with an error that names it. A product
+with a price per currency is a `Prices` field: see [Keep a price per currency](#keep-a-price-per-currency).
 
 ## Show it
 
@@ -219,16 +239,19 @@ assert_eq!(price.format(), "€1,234.50");                       // CURRENCY_LOC
 assert_eq!(price.format_locale("de-DE"), "1.234,50\u{a0}€");
 assert_eq!(price.format_locale("fr-FR"), "1\u{202f}234,50\u{a0}€");
 assert_eq!(Money::of(1234567, "INR")?.format_locale("en-IN"), "₹12,34,567.00");
+assert_eq!(Money::of(5, "CHF")?.format_locale("en"), "CHF\u{a0}5.00"); // no symbol: the code
 assert_eq!(price.to_string(), "1234.50 EUR");                  // for logs and machines
 # Ok::<_, laravel_currency::Error>(())
 ```
 
 The symbol, separators, grouping and the symbol's place come from CLDR, through ICU4X, for every
-locale. In MiniJinja views (the `minijinja` feature):
+locale; a currency of your own gets the locale's pattern with its code (`PTS 1,250`). The amount
+is never rounded: CLDR shows HUF without decimals, and HUF 1.50 still shows them. In MiniJinja
+views (the `minijinja` feature), `none` shows nothing, for an optional price:
 
 ```html
-{{ product.price|money }}            {# the app's locale #}
-{{ product.price|money("ja-JP") }}
+{{ order.total|money }}            {# the app's locale #}
+{{ order.total|money("ja-JP") }}
 ```
 
 ## Validate it
@@ -247,17 +270,24 @@ pub struct StoreProduct {
 
 #[laravel::input]
 #[validate(anyone)]
-pub struct StoreRefund {
-    #[validate(required, rules::amount().positive())]
-    pub amount: Money,                 // {"amount": 500, "currency": "USD"}
+pub struct ApplyGiftCard {
+    #[validate(required, rules::amount().currency_of_visitor())]
+    pub gift_card: Money,              // {"amount": 500, "currency": "USD"}, in the visitor's
 }
 ```
 
 Then `Money::of(&input.price, &input.currency)?` in the handler. `rules::amount()` reads the
-sibling field `currency`; `.currency_field("..")` names another and `.currency("USD")` fixes one.
-A money object must be in that currency, so `{"amount": 500000, "currency": "KWD"}` fails
-`rules::amount().currency("USD").max("500")`. Messages say what fits: "The price field must have
-at most 0 decimals in JPY."
+sibling field `currency`; `.currency_field("..")` names another, `.currency("USD")` fixes one,
+and `.currency_of_visitor()` takes the [visitor's](#show-the-visitors-currency), so a EUR gift
+card on a USD visit is a 422 rather than a `CurrencyMismatch` later. A money object must be in
+that currency, so `{"amount": 500000, "currency": "KWD"}` fails
+`rules::amount().currency("USD").max("500")`. Messages say what fits, with limits as money:
+"The price field must be at most $10,000.00." and "The price field must have at most 0 decimals
+in JPY."
+
+A `String` field takes text only, so a JSON number such as `12.5` fails with the framework's
+"must be a string"; a `Decimal` field takes text and numbers, but refuses text that isn't a
+number (`1,000`) with the framework's message before the rule runs.
 
 ## Convert between currencies
 
@@ -270,19 +300,25 @@ let price = Money::of("49.00", "USD")?;
 let conversion = price.convert("EUR", Rounding::HalfEven).await?;
 store_with_the_order(conversion.money, &conversion.rate); // value, provider and date
 
+let euros = price.convert("EUR", Rounding::HalfEven).await?.money; // the money alone
 let then = price.convert("EUR", Rounding::HalfEven).on(date(2026, 12, 4)).await?;
 let rate = ExchangeRate::find("GBP", "JPY").await?;
 # Ok(()) }
 # fn store_with_the_order(_: Money, _: &ExchangeRate) {}
 ```
 
+`convert` returns a `Conversion`, the money and the rate it used, rather than the money alone:
+the rate, its provider and its date are what you keep with an order to show later what a price
+was converted at. Take `.money` when that's all you need.
+
 Rates come from the providers in `CURRENCY_PROVIDERS` (`ecb` by default; `open_exchange_rates`
 with `OPEN_EXCHANGE_RATES_APP_ID`; `fixer` with `FIXER_ACCESS_KEY`), tried in order. Each
-provider's rates are stored as it publishes them; a pair it doesn't publish is its inverse or a
-cross rate through its base currency, kept to 15 significant digits, and the conversion uses
-exactly the `value` it records. A rate is used for a date when it's the provider's last on or
-before that date, at most `CURRENCY_MAX_RATE_AGE` days (7) older, so a weekend gets Friday's.
-Without one the error is `NoRate`, which says to run `currency:refresh`.
+provider's rates are stored as it publishes them, to 12 decimals; a pair it doesn't publish is
+its inverse or a cross rate through its base currency, kept to 15 significant digits, and the
+conversion uses exactly the `value` it records. A rate is used for a date when it's the
+provider's last on or before that date, at most `CURRENCY_MAX_RATE_AGE` days (7) older, so a
+weekend gets Friday's. Without one the error is `NoRate`, which names the providers it asked and
+says to run `currency:refresh`.
 
 A refresh leaves out a rate the table can't hold as it is: one that isn't above zero at its 12
 decimals (a smaller one would be stored as zero and make every price free), or 10^18 and more.
@@ -327,17 +363,34 @@ let provider = CurrencyServiceProvider::new().provider(Treasury).provider(Ecb::n
 ## Keep a price per currency
 
 ```rust,no_run
+use laravel::model::{create, model};
+use laravel::time::Timestamp;
 use laravel_currency::{Money, Prices, Rounding};
 
+#[model]
+pub struct Product {
+    pub id: i64,
+    #[embed]
+    pub price: Prices, // the base in price_amount and price_currency, the rest in price_others
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
 # async fn example() -> laravel::Result<()> {
-let prices = Prices::new(Money::of("49.00", "USD")?).set(Money::of("45.00", "EUR")?);
-let eur = prices.in_currency("EUR", Rounding::Up).await?;   // 45.00 EUR, as set
-let gbp = prices.in_currency("GBP", Rounding::Up).await?;   // 49.00 USD at the latest rate
+let price = Prices::new(Money::of("49.00", "USD")?).set(Money::of("45.00", "EUR")?);
+let product = create!(Product { price }).await?;
+let dear = Product::query().filter(Product::price.amount.gt(10_000)).get().await?;
+
+let eur = product.price.in_currency("EUR", Rounding::Up).await?; // 45.00 EUR, as set
+let gbp = product.price.in_currency("GBP", Rounding::Up).await?; // 49.00 USD converted to GBP
 # Ok(()) }
 ```
 
-The first price is the base that currencies without a price of their own are converted from.
-A model field of type `Prices` is a JSON column, a list of money.
+The first price is the base, which currencies without a price of their own are converted from at
+the latest rate. It's kept once: in `price_amount` and `price_currency`, the columns a `Money`
+field has, so typed filters work on it; the prices set in other currencies are JSON text in
+`price_others`. In the migration, `table.prices("price")` adds the three. Its JSON is a list,
+the base first: `[{"amount":4900,"currency":"USD"},{"amount":4500,"currency":"EUR"}]`.
 
 ## Show the visitor's currency
 
@@ -355,6 +408,11 @@ visitor's choice, `?currency=EUR`, which the session keeps; the session's; the `
 header Cloudflare adds; the regions of the `Accept-Language` header's languages (or a language's
 likely region, so `ja` is Japan's); and `CURRENCY_DEFAULT`, or the first supported currency when
 the default isn't one. Anyone can send those headers, so they only choose what to show.
+
+Code that has the request, such as middleware or a `ValidatesRequest::rules` hook, gets it with
+`VisitorCurrency::of(&request)`, and `rules::amount().currency_of_visitor()` checks money
+against it. The provider's middleware keeps it for the request, on routes of the `web` and `api`
+groups.
 
 ## Charge it with Stripe
 
@@ -379,35 +437,45 @@ let refunds = Money::of("10.000", "KWD")?.split_for_stripe(3)?;   // each one St
 
 ## Run on many servers
 
-The database is the source of truth. A refresh stores each provider's rates for a date as one
-upsert keyed by provider, date, base and quote, retried on a deadlock, so every server may run
-`currency:refresh` at once; the schedule doesn't use `on_one_server`. Lookups read the database,
-and the cache only keeps a provider's rates for a date for `CURRENCY_CACHE_TTL` seconds (3600).
-A refresh forgets the entries it changed in its own cache store, so with a shared store (Redis,
-the database) every server sees new rates at once; with each server's memory cache, a server
-that read a day's rates before they were revised keeps them until the TTL. A lookup that finds
-nothing is never cached.
+The database is the source of truth. `currency:refresh` runs daily at 17:00 UTC by default, or
+as `CURRENCY_REFRESH` says (`hourly`, or a cron expression such as `0 */6 * * *`), and on one
+server, so a cluster calls each provider once a run: Open Exchange Rates' and Fixer's plans
+count calls. That needs a cache store every server shares (`database` or `redis`), as the
+scheduler's `on_one_runner` does; with each server's own memory cache, every server refreshes.
+
+That stays safe, as does a refresh run by hand on several servers at once: a provider's rates
+for a date are stored as one upsert keyed by provider, date, base and quote, retried on a
+deadlock, so a second run writes the same rows. Lookups read the database, and the cache only
+keeps a provider's rates for a date for `CURRENCY_CACHE_TTL` seconds (3600). A refresh forgets
+the entries it changed in its own cache store, so with a shared store every server sees new
+rates at once; with each server's memory cache, a server that read a day's rates before they
+were revised keeps them until the TTL. A lookup that finds nothing is never cached.
 
 ## Test your application
 
-`FakeProvider` gives rates without the network; give it to the service provider:
+`ExchangeRate::fake(&app)` swaps the application's rate providers for a `FakeProvider`, as
+`mail::fake()` swaps the mailer, on an application set up as [Install](#install) says. `store()`
+then stores its rates, for every date it has, without a refresh or the clock:
 
 ```rust,no_run
-use laravel::time::civil::date;
-use laravel_currency::{CurrencyServiceProvider, FakeProvider};
+use laravel::testing::prelude::*;
+use laravel::time::today;
+use laravel_currency::ExchangeRate;
 
-let rates = FakeProvider::new().rates(date(2026, 12, 10), "EUR", [("USD", "1.0855")]);
-# let app = laravel::Application::configure()
-.with_providers(move |providers| {
-    providers.add(CurrencyServiceProvider::new().provider(rates.clone()));
-})
-# ;
-// then run `currency:refresh`; rates.fail("down") makes it fail, rates.fetches() counts.
+# async fn test(app: Application) -> laravel::Result<()> {
+let rates = ExchangeRate::fake(&app).rates(today(), "EUR", [("USD", "1.0855")]);
+rates.store().await?;
+
+app.get("/?currency=EUR").await.assert_ok();
+rates.fail("503 Service Unavailable"); // currency:refresh now fails; rates.fetches() counts
+# Ok(()) }
 ```
 
-The real providers' answers can be faked with Laravel's HTTP client fake, as this package's own
-tests do with recorded files in `tests/fixtures/`. Travel the clock to the rates' date, as
-"latest" means today.
+Lookups use the latest rates within `CURRENCY_MAX_RATE_AGE` days of the application's today, so
+date the fake's rates `today()` or travel the clock to their date. A currency of your own in the
+fake must be defined first, as [Make money](#make-money) shows. To test against the real
+providers' answers, fake their URLs with Laravel's HTTP client fake; `docs/api.md` lists the URLs
+and what they answer.
 
 ## What isn't supported yet
 

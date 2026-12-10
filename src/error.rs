@@ -95,9 +95,11 @@ pub enum Error {
     )]
     Empty { operation: &'static str },
 
-    /// No stored rate converts between the two currencies on that date.
+    /// No stored rate from the providers in use converts between the two currencies on that
+    /// date. `providers` names them, such as `ecb or fake`.
     #[error(
-        "No {base} to {quote} rate is known on {date}, nor in the {max_age} days before: run `currency:refresh` (with --date for a past date), or list a provider that quotes both in CURRENCY_PROVIDERS."
+        "No {base} to {quote} rate from {providers} is known on {date}{}: run `currency:refresh` (with --date for a past date), or add a provider that quotes both.",
+        older(*max_age)
     )]
     #[status(503)]
     NoRate {
@@ -105,6 +107,7 @@ pub enum Error {
         quote: Currency,
         date: Date,
         max_age: i64,
+        providers: String,
     },
 
     /// A rate provider couldn't be reached, or answered with an error.
@@ -112,12 +115,36 @@ pub enum Error {
     #[status(502)]
     Provider { provider: String, message: String },
 
-    /// Stripe can't take this amount or currency as it is.
-    #[error("Stripe can't take {money}: {reason}")]
+    /// A setting the package can't work with, such as a `CURRENCY_MAX_RATE_AGE` of 3651, or an
+    /// argument such as a `--provider` the application doesn't have. `setting` names it; booting
+    /// fails with the settings'.
+    #[error("{message}")]
+    Config { setting: String, message: String },
+
+    /// Stripe can't take this amount or currency as it is, or sent an amount that isn't one of
+    /// its own. `money` is what was refused, `reason` the whole message.
+    #[error("{reason}")]
     Stripe { money: String, reason: String },
 }
 
+/// How far back a lookup looked, for [`Error::NoRate`].
+fn older(max_age: i64) -> String {
+    if max_age == 0 {
+        ", and CURRENCY_MAX_RATE_AGE=0 allows no older rate".to_owned()
+    } else {
+        format!(" or in the {max_age} days before")
+    }
+}
+
 impl Error {
+    /// The error of a setting that's wrong, as `message` says.
+    pub(crate) fn config(setting: &str, message: impl Into<String>) -> Self {
+        Self::Config {
+            setting: setting.to_owned(),
+            message: message.into(),
+        }
+    }
+
     /// The package's error inside a `laravel::Error`, as the async calls return it.
     ///
     /// ```

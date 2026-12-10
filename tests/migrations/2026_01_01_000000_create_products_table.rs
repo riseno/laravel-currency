@@ -7,7 +7,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.id();
             table.string("name");
             table.money("price");
-            table.json("prices");
+            table.prices("prices");
             table.timestamps();
         })
         .await

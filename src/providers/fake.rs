@@ -6,17 +6,21 @@ use laravel::time::civil::Date;
 use super::{RateProvider, RateTable, failed};
 
 /// Rates you set, for tests and for fixed rates of your own, that never touch the network.
-/// Clones share their rates, so a test can change them after giving one to the application.
+/// Clones share their rates, so a test can change them after the application has one.
 ///
-/// ```
-/// use laravel::time::civil::date;
-/// use laravel_currency::{CurrencyServiceProvider, FakeProvider};
+/// In a test, [`ExchangeRate::fake`](crate::ExchangeRate::fake) swaps one in for the
+/// application's providers. [`store`](Self::store) then stores its rates, or `currency:refresh`
+/// fetches them.
 ///
-/// let rates = FakeProvider::new()
-///     .rates(date(2026, 12, 10), "EUR", [("USD", "1.0855"), ("GBP", "0.83418")]);
+/// ```no_run
+/// use laravel::time::today;
+/// use laravel_currency::ExchangeRate;
 ///
-/// let provider = CurrencyServiceProvider::new().provider(rates.clone());
-/// # let _ = provider;
+/// # async fn example(app: laravel::Application) -> laravel::Result<()> {
+/// let rates = ExchangeRate::fake(&app)
+///     .rates(today(), "EUR", [("USD", "1.0855"), ("GBP", "0.83418")]);
+/// rates.store().await?;
+/// # Ok(()) }
 /// ```
 #[derive(Clone)]
 pub struct FakeProvider {
@@ -113,6 +117,41 @@ impl FakeProvider {
     /// ```
     pub fn succeed(&self) {
         *self.state.failure.lock().expect("the fake isn't poisoned") = None;
+    }
+
+    /// Stores the fake's rates for every date it has, as `currency:refresh` would one date at a
+    /// time, without fetching and whatever the application's clock says. Lookups then find them:
+    /// the latest within `CURRENCY_MAX_RATE_AGE` days of today, so date them `today()` or travel
+    /// the clock to their date.
+    ///
+    /// ```no_run
+    /// use laravel::time::today;
+    /// use laravel_currency::ExchangeRate;
+    ///
+    /// # async fn example(app: laravel::Application) -> laravel::Result<()> {
+    /// ExchangeRate::fake(&app)
+    ///     .rates(today(), "EUR", [("USD", "1.0855")])
+    ///     .store()
+    ///     .await?;
+    ///
+    /// assert_eq!(ExchangeRate::find("EUR", "USD").await?.provider, "fake");
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Database errors.
+    pub async fn store(&self) -> laravel::Result<()> {
+        let tables = self
+            .state
+            .tables
+            .lock()
+            .expect("the fake isn't poisoned")
+            .clone();
+        for table in &tables {
+            crate::models::store(&self.name, table).await?;
+        }
+        Ok(())
     }
 
     /// How many times the application fetched from it.

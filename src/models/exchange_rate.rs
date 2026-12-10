@@ -1,5 +1,6 @@
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use laravel::cache;
@@ -12,13 +13,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::money::ratio::Ratio;
 use crate::providers::{Providers, RateTable, failed, storable};
-use crate::{Currency, CurrencyConfig, Error, ExactMoney, IntoCurrency, Money, Rounding};
+use crate::{
+    Currency, CurrencyConfig, Error, ExactMoney, FakeProvider, IntoCurrency, Money, Rounding,
+};
 
 /// The table rates are stored in, one row per provider, date, base and quote.
 pub(crate) const TABLE: &str = "currency_exchange_rates";
 
 /// Significant digits kept for a rate the package works out (an inverse or a cross rate).
 const DIGITS: i32 = 15;
+
+/// Decimals the rates table keeps, rounded half-even.
+pub(crate) const DECIMALS: u32 = 12;
 
 type Pending<T> = Pin<Box<dyn Future<Output = laravel::Result<T>> + Send>>;
 
@@ -82,9 +88,9 @@ impl ExchangeRate {
     }
 
     /// Fetches the latest rates from every provider and stores them; add `.on(date)` for a past
-    /// date, or `.provider(name)` for one provider. `currency:refresh` runs it, on every server
-    /// at once if they like: each provider's rates for a date are one upsert, the same on every
-    /// server.
+    /// date, or `.provider(name)` for one provider. `currency:refresh` runs it, scheduled on one
+    /// server; several at once are safe too, as each provider's rates for a date are one upsert,
+    /// the same on every server.
     ///
     /// ```no_run
     /// use laravel_currency::ExchangeRate;
@@ -98,12 +104,37 @@ impl ExchangeRate {
     ///
     /// # Errors
     ///
-    /// The first provider's failure, after the others' rates are stored; database errors.
+    /// The first provider's failure, after the others' rates are stored; [`Error::Config`] for a
+    /// `.provider(name)` the application doesn't have; database errors.
     pub fn refresh() -> Refresh {
         Refresh {
             date: None,
             provider: None,
         }
+    }
+
+    /// For tests: swaps the application's rate providers for one [`FakeProvider`] named `fake`,
+    /// as `mail::fake()` swaps its mailer, and returns it. Give it rates, then
+    /// [`store`](FakeProvider::store) them, or run `currency:refresh`, which then fetches from it
+    /// alone. Call it before the requests that look rates up.
+    ///
+    /// ```no_run
+    /// use laravel::testing::prelude::*;
+    /// use laravel::time::today;
+    /// use laravel_currency::ExchangeRate;
+    ///
+    /// # async fn example(app: Application) -> laravel::Result<()> {
+    /// let rates = ExchangeRate::fake(&app).rates(today(), "EUR", [("USD", "1.0855")]);
+    /// rates.store().await?;
+    ///
+    /// app.get("/?currency=EUR").await.assert_ok();
+    /// rates.fail("503 Service Unavailable"); // and currency:refresh fails
+    /// # Ok(()) }
+    /// ```
+    pub fn fake(app: &laravel::Application) -> FakeProvider {
+        let fake = FakeProvider::new();
+        app.swap(Providers(vec![Arc::new(fake.clone())]));
+        fake
     }
 
     fn same(currency: Currency, date: Date) -> Self {
@@ -314,11 +345,13 @@ impl IntoFuture for Refresh {
             if chosen.is_empty()
                 && let Some(name) = &self.provider
             {
-                return Err(Error::Provider {
-                    provider: name.clone(),
-                    message: "it isn't one of the application's providers (CURRENCY_PROVIDERS)"
-                        .to_owned(),
-                }
+                return Err(Error::config(
+                    "provider",
+                    format!(
+                        "There's no `{name}` rate provider in this application: use {}.",
+                        providers.names()
+                    ),
+                )
                 .into());
             }
             // A table dated after the date asked for, or after today (tomorrow, for a feed dated
@@ -360,10 +393,10 @@ impl IntoFuture for Refresh {
 
 async fn providers() -> laravel::Result<Inject<Providers>> {
     laravel::resolve::<Providers>().await.map_err(|_| {
-        Error::Provider {
-            provider: "laravel-currency".to_owned(),
-            message: "register CurrencyServiceProvider in src/app.rs, with providers.add(laravel_currency::CurrencyServiceProvider::new())".to_owned(),
-        }
+        Error::config(
+            "CurrencyServiceProvider",
+            "Exchange rates need the package's service provider: register it in src/app.rs, with providers.add(laravel_currency::CurrencyServiceProvider::new()).",
+        )
         .into()
     })
 }
@@ -372,27 +405,28 @@ async fn providers() -> laravel::Result<Inject<Providers>> {
 /// retried on a deadlock, so any number of servers may store the same table at once. Then
 /// forgets the cached lookups it changed. Returns how many rates it stored: a rate the table
 /// can't hold as it is (zero, say, which would convert any amount to nothing) is left out.
-async fn store(provider: &str, table: &RateTable) -> laravel::Result<usize> {
+pub(crate) async fn store(provider: &str, table: &RateTable) -> laravel::Result<usize> {
     let now = laravel::now().timestamp();
     let rows: Vec<Values> = table
         .rates
         .iter()
-        .filter(|&(quote, rate)| {
-            let kept = storable(rate);
-            if !kept {
+        .filter_map(|(quote, rate)| {
+            let text = Ratio::decimal(rate)
+                .filter(|_| storable(rate))
+                .map(|rate| rate.to_decimal_string(DECIMALS));
+            if text.is_none() {
                 tracing::warn!(provider, %quote, %rate, "left out a rate the rates table can't hold");
             }
-            kept
-        })
-        .map(|(quote, rate)| {
-            Values::new()
-                .set("provider", provider)
-                .set("date", table.date)
-                .set("base", table.base)
-                .set("quote", *quote)
-                .set("rate", rate.clone())
-                .set("created_at", now)
-                .set("updated_at", now)
+            Some(
+                Values::new()
+                    .set("provider", provider)
+                    .set("date", table.date)
+                    .set("base", table.base)
+                    .set("quote", *quote)
+                    .set("rate", text?)
+                    .set("created_at", now)
+                    .set("updated_at", now),
+            )
         })
         .collect();
     if rows.is_empty() {
@@ -437,7 +471,8 @@ async fn find(
         return Ok(ExchangeRate::same(base, date));
     }
     let config = laravel::config().section::<CurrencyConfig>().clone();
-    for provider in &providers().await?.0 {
+    let providers = providers().await?;
+    for provider in &providers.0 {
         let Some(stored) = stored(provider.name(), date, &config).await? else {
             continue;
         };
@@ -456,6 +491,7 @@ async fn find(
         quote,
         date,
         max_age: config.max_rate_age,
+        providers: providers.names(),
     }
     .into())
 }
@@ -485,10 +521,16 @@ async fn stored(
         .filter(col("provider").eq(provider))
         .filter(col("date").eq(latest))
         .select(["base", "quote", "rate"])
-        .get::<(Currency, Currency, Decimal)>()
+        .get::<(Currency, Currency, String)>()
         .await?
         .into_iter()
-        .map(|(base, quote, rate)| (base, quote, rate.normalized()))
+        .filter_map(|(base, quote, rate)| {
+            Some((
+                base,
+                quote,
+                rate.trim().parse::<Decimal>().ok()?.normalized(),
+            ))
+        })
         .collect();
     let stored = Stored {
         date: latest,

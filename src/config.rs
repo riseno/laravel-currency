@@ -1,8 +1,9 @@
 use std::fmt;
 
+use icu_locale::Locale;
 use laravel::config::Section;
 
-use crate::Error;
+use crate::{Currency, Error};
 
 /// The package's settings, read from the environment. Change them in `with_config` with
 /// `config.section_mut::<CurrencyConfig>()`.
@@ -12,7 +13,8 @@ use crate::Error;
 /// | `CURRENCY_DEFAULT` | `USD` | The visitor's currency when nothing else tells it |
 /// | `CURRENCY_SUPPORTED` | (any) | The currencies a visitor may get, separated by commas |
 /// | `CURRENCY_LOCALE` | `en` | The locale [`Money::format`](crate::Money::format) and the `money` filter use |
-/// | `CURRENCY_PROVIDERS` | `ecb` | The rate providers, in the order lookups try them |
+/// | `CURRENCY_PROVIDERS` | `ecb` | The rate providers, separated by commas, in the order lookups try them |
+/// | `CURRENCY_REFRESH` | `daily` | How often `currency:refresh` runs: `daily` (17:00 UTC), `hourly`, or a cron expression in UTC |
 /// | `CURRENCY_MAX_RATE_AGE` | `7` | How many days a rate may be older than the date it's used for, 0 to 3650 |
 /// | `CURRENCY_CACHE_TTL` | `3600` | How many seconds a provider's rates for a date stay cached |
 /// | `OPEN_EXCHANGE_RATES_APP_ID` | | The Open Exchange Rates app id |
@@ -20,12 +22,17 @@ use crate::Error;
 /// | `FIXER_URL` | `https://data.fixer.io/api` | Fixer's API |
 /// | `FIXER_ALLOW_HTTP` | `false` | Whether Fixer may run over `http://`, as its free plan only answers there: the access key then travels in the clear and anyone on the way can change the rates |
 ///
+/// A setting that isn't one of these values stops the application starting, with an error that
+/// names it.
+///
 /// ```no_run
 /// use laravel::Application;
 /// use laravel_currency::CurrencyConfig;
 ///
 /// let app = Application::configure().with_config(|config, _| {
-///     config.section_mut::<CurrencyConfig>().locale = "de-DE".to_owned();
+///     let currency = config.section_mut::<CurrencyConfig>();
+///     currency.locale = "de-DE".to_owned();
+///     currency.refresh = "hourly".to_owned();
 /// });
 /// # let _ = app;
 /// ```
@@ -45,6 +52,10 @@ pub struct CurrencyConfig {
     /// try them; `ecb` when empty. Providers given to the service provider replace them.
     #[env("CURRENCY_PROVIDERS", separator = ",")]
     pub providers: Vec<String>,
+    /// How often `currency:refresh` runs, on one server: `daily` at 17:00 UTC, after the ECB
+    /// publishes; `hourly`; or a five-field cron expression in UTC, such as `0 */6 * * *`.
+    #[env("CURRENCY_REFRESH", default = "daily")]
+    pub refresh: String,
     /// How many days a rate may be older than the date it's used for, 0 to 3650.
     #[env("CURRENCY_MAX_RATE_AGE", default = 7)]
     pub max_rate_age: i64,
@@ -67,18 +78,63 @@ pub struct CurrencyConfig {
 }
 
 impl CurrencyConfig {
-    /// The settings lookups can't work with, as the error that stops the application starting.
+    /// The first setting the package can't work with, as the error that stops the application
+    /// starting. Currencies the application defines must be defined by then.
     pub(crate) fn check(&self) -> Result<(), Error> {
-        if (0..=3650).contains(&self.max_rate_age) {
-            return Ok(());
+        if !(0..=3650).contains(&self.max_rate_age) {
+            return Err(Error::config(
+                "CURRENCY_MAX_RATE_AGE",
+                format!(
+                    "CURRENCY_MAX_RATE_AGE is {}: set it to a number of days from 0 to 3650.",
+                    self.max_rate_age
+                ),
+            ));
         }
-        Err(Error::Provider {
-            provider: "laravel-currency".to_owned(),
-            message: format!(
-                "CURRENCY_MAX_RATE_AGE is {}: set it to a number of days from 0 to 3650",
-                self.max_rate_age
-            ),
-        })
+        let currency = |setting: &str, holds: &str, code: &str| {
+            Currency::of(code).map(drop).map_err(|_| {
+                Error::config(
+                    setting,
+                    format!(
+                        "{setting} {holds} `{code}`, which isn't a currency: use an ISO 4217 code such as USD, or define yours with Currency::define before the application starts."
+                    ),
+                )
+            })
+        };
+        currency("CURRENCY_DEFAULT", "is", &self.default)?;
+        for code in self.supported.iter().map(|code| code.trim()) {
+            if !code.is_empty() {
+                currency("CURRENCY_SUPPORTED", "lists", code)?;
+            }
+        }
+        if self.locale.replace('_', "-").parse::<Locale>().is_err() {
+            return Err(Error::config(
+                "CURRENCY_LOCALE",
+                format!(
+                    "CURRENCY_LOCALE is `{}`, which isn't a locale: use a language tag such as en, en-US or de-CH.",
+                    self.locale
+                ),
+            ));
+        }
+        if self.refresh_cron().is_none() {
+            return Err(Error::config(
+                "CURRENCY_REFRESH",
+                format!(
+                    "CURRENCY_REFRESH is `{}`: use daily, hourly, or a five-field cron expression in UTC such as `0 */6 * * *`.",
+                    self.refresh
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// When `currency:refresh` runs, as a cron expression, or `None` for a setting that isn't one.
+    pub(crate) fn refresh_cron(&self) -> Option<&str> {
+        let refresh = self.refresh.trim();
+        match refresh.to_ascii_lowercase().as_str() {
+            "daily" => Some("0 17 * * *"),
+            "hourly" => Some("0 * * * *"),
+            _ => (refresh.split_whitespace().count() == 5).then_some(refresh),
+        }
     }
 }
 
@@ -90,6 +146,7 @@ impl fmt::Debug for CurrencyConfig {
             .field("supported", &self.supported)
             .field("locale", &self.locale)
             .field("providers", &self.providers)
+            .field("refresh", &self.refresh)
             .field("max_rate_age", &self.max_rate_age)
             .field("cache_ttl", &self.cache_ttl)
             .field(

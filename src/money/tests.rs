@@ -417,8 +417,68 @@ fn shown_to_machines_and_people() {
     Currency::define("PTS", 0).unwrap();
     assert_eq!(
         Money::of(1250, "PTS").unwrap().format_locale("de"),
-        "1.250 PTS"
+        "1.250\u{a0}PTS"
     );
+}
+
+#[test]
+fn every_amount_is_shown_as_it_is_in_the_locales_pattern() {
+    // A defined currency takes the locale's pattern, with its code where a symbol goes, as ICU
+    // does for an ISO currency it has no symbol for (CHF in English).
+    Currency::define("PTS", 0).unwrap();
+    let points = Money::of(1250, "PTS").unwrap();
+    assert_eq!(points.format_locale("en"), "PTS\u{a0}1,250");
+    assert_eq!(points.format_locale("ar-EG"), "\u{200f}١٬٢٥٠\u{a0}PTS");
+    assert_eq!(
+        points.format_locale("he-IL"),
+        "\u{200f}1,250\u{a0}\u{200f}PTS"
+    );
+    assert_eq!(
+        Money::of(1, "CHF").unwrap().format_locale("en"),
+        "CHF\u{a0}1.00"
+    );
+    let credit = Currency::define("CREDITS", 2).unwrap();
+    assert_eq!(
+        Money::of("-12.5", credit).unwrap().format_locale("en"),
+        "-CREDITS\u{a0}12.50"
+    );
+    // CLDR shows HUF, IRR, MGA and IQD without decimals; an amount that has some keeps them.
+    for (amount, code, shown) in [
+        ("1.50", "HUF", "HUF\u{a0}1.50"),
+        ("150", "HUF", "HUF\u{a0}150"),
+        ("1.50", "IRR", "IRR\u{a0}1.50"),
+        ("1.25", "MGA", "MGA\u{a0}1.25"),
+        ("1.505", "IQD", "IQD\u{a0}1.505"),
+        ("2", "IQD", "IQD\u{a0}2"),
+    ] {
+        let money = Money::of(amount, code).unwrap();
+        assert_eq!(money.format_locale("en"), shown, "{money}");
+    }
+}
+
+/// CLDR has no symbol for some currencies in some locales, CHF in English for one. ICU4X then
+/// shows the code, which is right, and in a debug build printed the miss to stderr, once for
+/// every price shown.
+#[test]
+fn a_currency_without_a_symbol_prints_nothing() {
+    if std::env::var_os("LARAVEL_CURRENCY_FORMAT_CHILD").is_some() {
+        for locale in ["en", "de-DE", "ja-JP"] {
+            let _ = Money::of(1, "CHF").unwrap().format_locale(locale);
+        }
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "money::tests::a_currency_without_a_symbol_prints_nothing",
+            "--nocapture",
+        ])
+        .env("LARAVEL_CURRENCY_FORMAT_CHILD", "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("ICU4X"), "{stderr}");
 }
 
 #[test]
@@ -441,7 +501,7 @@ fn price_lists_keep_one_price_per_currency() {
         .set(Money::of(45, "EUR").unwrap())
         .set(usd("50"));
     assert_eq!(prices.base(), usd("50"));
-    assert_eq!(prices.all().len(), 2);
+    assert_eq!(prices.all(), [usd("50"), Money::of(45, "EUR").unwrap()]);
     let json = serde_json::to_string(&prices).unwrap();
     assert_eq!(
         json,
@@ -506,7 +566,12 @@ mod stripe {
                 .unwrap(),
             100
         );
-        assert!(Money::from_stripe(550, "isk").is_err());
+        // The step and the refused amount, each in its own units.
+        let message = fils.to_stripe_amount().unwrap_err().to_string();
+        assert!(message.contains("in steps of 0.010 KWD"), "{message}");
+        let message = Money::from_stripe(550, "isk").unwrap_err().to_string();
+        assert!(message.contains("Stripe's ISK amount 550"), "{message}");
+        assert!(!message.contains("0 ISK"), "{message}");
         assert!(Money::from_stripe(1, "isk").is_err());
         let points = Currency::define("STARS", 0).unwrap();
         assert!(Money::of(1, points).unwrap().to_stripe_amount().is_err());

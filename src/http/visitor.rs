@@ -3,12 +3,17 @@ use std::convert::Infallible;
 use icu_locale::{LanguageIdentifier, LocaleExpander};
 use laravel::axum::extract::FromRequestParts;
 use laravel::axum::http::request::Parts;
+use laravel::axum::http::{HeaderMap, Uri};
+use laravel::http::{Next, Request, Response, middleware};
 use laravel::session::Session;
 
 use crate::{Currency, CurrencyConfig};
 
 /// The session key the visitor's choice is kept under.
 const SESSION_KEY: &str = "currency";
+
+/// The key of the request context's hidden value that holds the visitor's currency.
+const CONTEXT_KEY: &str = "laravel-currency.visitor";
 
 /// A handler argument: the currency to show this visitor prices in.
 ///
@@ -37,15 +42,62 @@ const SESSION_KEY: &str = "currency";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VisitorCurrency(pub Currency);
 
+impl VisitorCurrency {
+    /// The visitor's currency, as the handler argument gets it, for code that has the request:
+    /// middleware, or a [`ValidatesRequest::rules`](laravel::validation::ValidatesRequest::rules)
+    /// hook.
+    ///
+    /// ```no_run
+    /// use laravel::http::Request;
+    /// use laravel_currency::VisitorCurrency;
+    ///
+    /// pub async fn show(request: Request) -> String {
+    ///     format!("Prices in {}", VisitorCurrency::of(&request))
+    /// }
+    /// ```
+    #[must_use]
+    pub fn of(request: &Request) -> Currency {
+        detect(
+            request.uri(),
+            request.headers(),
+            request.extension::<Session>(),
+        )
+    }
+
+    /// The visitor's currency kept for the request being handled, for a rule that has no request
+    /// of its own; `None` outside a request of the `web` or `api` group.
+    pub(crate) fn current() -> Option<Currency> {
+        laravel::context::Context::current()?;
+        laravel::context::get_hidden::<String>(CONTEXT_KEY)
+            .and_then(|code| Currency::of(&code).ok())
+    }
+}
+
 impl<S: Send + Sync> FromRequestParts<S> for VisitorCurrency {
     type Rejection = Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Infallible> {
-        Ok(Self(detect(parts)))
+        let currency = Self::current().unwrap_or_else(|| {
+            detect(
+                &parts.uri,
+                &parts.headers,
+                parts.extensions.get::<Session>(),
+            )
+        });
+        Ok(Self(currency))
     }
 }
 
-fn detect(parts: &Parts) -> Currency {
+/// Keeps the visitor's currency in the request's context, where
+/// `rules::amount().currency_of_visitor()` reads it. The provider adds it to the `web` and `api`
+/// groups, after the session starts.
+#[middleware]
+pub(crate) async fn keep_visitor_currency(request: Request, next: Next) -> Response {
+    laravel::context::add_hidden(CONTEXT_KEY, VisitorCurrency::of(&request).code());
+    next.run(request).await
+}
+
+fn detect(uri: &Uri, headers: &HeaderMap, session: Option<&Session>) -> Currency {
     let config = laravel::config();
     let config = config.section::<CurrencyConfig>();
     let supported = |currency: Currency| {
@@ -60,9 +112,7 @@ fn detect(parts: &Parts) -> Currency {
             .ok()
             .filter(|&currency| supported(currency))
     };
-    let session = parts.extensions.get::<Session>();
-
-    let chosen = parts.uri.query().and_then(|query| {
+    let chosen = uri.query().and_then(|query| {
         query
             .split('&')
             .find_map(|pair| pair.strip_prefix("currency="))
@@ -74,12 +124,7 @@ fn detect(parts: &Parts) -> Currency {
         }
         return currency;
     }
-    let header = |name: &str| {
-        parts
-            .headers
-            .get(name)
-            .and_then(|value| value.to_str().ok())
-    };
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
     session
         .and_then(|session| session.get::<String>(SESSION_KEY))
         .and_then(|code| pick(&code))

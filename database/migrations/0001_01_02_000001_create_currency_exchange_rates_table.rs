@@ -9,7 +9,8 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.date("date");
             table.string("base").length(8);
             table.string("quote").length(8);
-            table.decimal("rate", 30, 12);
+            // Text, as SQLite's decimal is a float: every database keeps the 12 decimals exactly.
+            table.string("rate").length(32);
             table.timestamps();
             table.unique(["provider", "date", "base", "quote"]);
         })

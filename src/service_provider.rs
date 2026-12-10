@@ -5,15 +5,16 @@ use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
 
 use crate::console::RefreshCommand;
+use crate::http::keep_visitor_currency;
 use crate::providers::Providers;
 use crate::{CurrencyConfig, RateProvider};
 
 laravel::db::migrations!(pub(crate) fn migrations = "database/migrations");
 
 /// Registers the package: its settings, the `currency_exchange_rates` table, the
-/// `currency:refresh` command, scheduled daily at 17:00 on every server that runs the scheduler
-/// (it's safe on all of them at once), the rate providers, and with the `minijinja` feature the
-/// `money` filter.
+/// `currency:refresh` command, scheduled as `CURRENCY_REFRESH` says (daily at 17:00 UTC by
+/// default) on one of the servers that run the scheduler, the rate providers, and with the
+/// `minijinja` feature the `money` filter.
 ///
 /// ```no_run
 /// use laravel::Application;
@@ -40,9 +41,9 @@ impl CurrencyServiceProvider {
         Self::default()
     }
 
-    /// Uses this rate provider, such as a [`FakeProvider`](crate::FakeProvider) in tests or one
-    /// of your own. Providers given here replace `CURRENCY_PROVIDERS`, and lookups try them in
-    /// the order given.
+    /// Uses this rate provider, such as one of your own. Providers given here replace
+    /// `CURRENCY_PROVIDERS`, and lookups try them in the order given. Tests swap them all for a
+    /// fake with [`ExchangeRate::fake`](crate::ExchangeRate::fake).
     ///
     /// ```
     /// use laravel_currency::{CurrencyServiceProvider, Ecb, FakeProvider};
@@ -79,7 +80,23 @@ impl ServiceProvider for CurrencyServiceProvider {
             }
         });
         app.commands().add::<RefreshCommand>();
-        app.schedule().command("currency:refresh").daily_at("17:00");
+        // One server refreshes, to save the provider's calls; a refresh that runs twice anyway
+        // (servers without a shared cache store) stores the same rows. A setting that isn't a
+        // schedule stops the application in `boot`, with its own message.
+        let config = app.config().section::<CurrencyConfig>();
+        let cron = config.refresh_cron().unwrap_or("0 17 * * *").to_owned();
+        app.schedule()
+            .command("currency:refresh")
+            .cron(cron)
+            .on_one_runner();
+        // For `rules::amount().currency_of_visitor()`, which has no request of its own.
+        app.middleware()
+            .web(|web| {
+                web.append(keep_visitor_currency);
+            })
+            .api(|api| {
+                api.append(keep_visitor_currency);
+            });
         #[cfg(feature = "minijinja")]
         app.views().minijinja(crate::views::register);
     }

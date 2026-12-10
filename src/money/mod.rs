@@ -20,8 +20,8 @@ use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
 
 pub use currency::{Currency, IntoCurrency};
-pub use exact::{ExactMoney, Numeric};
-pub use prices::Prices;
+pub use exact::{ExactMoney, IntoNumeric, Numeric};
+pub use prices::{Prices, PricesColumns};
 pub use rounding::Rounding;
 
 use crate::Error;
@@ -56,8 +56,10 @@ pub struct Money {
     pub currency: Currency,
 }
 
-/// Money as JSON carries it, before it's checked into money's range.
+/// Money as JSON carries it, before it's checked into money's range. Its errors name it
+/// `Money`, as that's what the input should have been.
 #[derive(Deserialize)]
+#[serde(rename = "Money")]
 struct Unchecked {
     amount: i64,
     currency: Currency,
@@ -89,9 +91,9 @@ impl Money {
     ///
     /// [`Error::UnknownCurrency`], [`Error::InvalidNumber`], [`Error::TooPrecise`] (round with
     /// [`ExactMoney`] first) and [`Error::Overflow`].
-    pub fn of(amount: impl Into<Numeric>, currency: impl IntoCurrency) -> Result<Self, Error> {
+    pub fn of(amount: impl IntoNumeric, currency: impl IntoCurrency) -> Result<Self, Error> {
         let currency = currency.into_currency()?;
-        let major = amount.into().0?;
+        let major = amount.into_numeric().0?;
         let minor = major.scale(i32::from(currency.decimals()));
         let Some(minor) = minor.round(Rounding::Unnecessary) else {
             return Err(Error::TooPrecise {
@@ -187,7 +189,8 @@ impl Money {
         self.with(i128::from(self.amount) - i128::from(other.amount))
     }
 
-    /// The amount `quantity` times over, which never rounds.
+    /// The amount `quantity` times over, such as three tickets, which never rounds and so takes
+    /// no [`Rounding`]. For a rate, a discount or a tax, use [`multiply`](Self::multiply).
     ///
     /// ```
     /// use laravel_currency::Money;
@@ -203,7 +206,8 @@ impl Money {
         self.with(i128::from(self.amount) * i128::from(quantity))
     }
 
-    /// The amount times a number such as a tax rate, rounded to the minor unit.
+    /// The amount times a number such as a tax rate, rounded to the minor unit as you say. For a
+    /// whole quantity, [`times`](Self::times) needs no rounding.
     ///
     /// ```
     /// use laravel_currency::{Money, Rounding};
@@ -218,7 +222,7 @@ impl Money {
     /// # Errors
     ///
     /// [`Error::InvalidNumber`], [`Error::RoundingNecessary`] and [`Error::Overflow`].
-    pub fn multiply(self, factor: impl Into<Numeric>, rounding: Rounding) -> Result<Self, Error> {
+    pub fn multiply(self, factor: impl IntoNumeric, rounding: Rounding) -> Result<Self, Error> {
         self.exact().multiply(factor).round(rounding)
     }
 
@@ -235,7 +239,7 @@ impl Money {
     ///
     /// [`Error::DivisionByZero`], [`Error::InvalidNumber`], [`Error::RoundingNecessary`] and
     /// [`Error::Overflow`].
-    pub fn divide(self, divisor: impl Into<Numeric>, rounding: Rounding) -> Result<Self, Error> {
+    pub fn divide(self, divisor: impl IntoNumeric, rounding: Rounding) -> Result<Self, Error> {
         self.exact().divide(divisor).round(rounding)
     }
 

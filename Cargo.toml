@@ -3,7 +3,7 @@ name = "laravel-currency"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
-description = "Currencies, money and exchange rates for Laravel Rust: an exact Money type in integer minor units, model columns, JSON, validation, locale formatting, stored exchange rates refreshed safely on every server, price lists, the visitor's currency, and Stripe amounts."
+description = "Currencies, money and exchange rates for Laravel Rust: an exact Money type in integer minor units, model columns, JSON, validation, locale formatting, stored exchange rates refreshed safely across servers, price lists, the visitor's currency, and Stripe amounts."
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/riseno/laravel-currency"
@@ -29,10 +29,12 @@ laravel = { package = "laravel-rust", version = "=0.3.0", default-features = fal
 # `RateProvider` is a trait object, which `async fn` in traits can't be yet.
 async-trait = "0.1"
 # CLDR's currency formats (symbol, separators, position) for every locale, and the likely region
-# of a bare language such as `de`.
-icu_experimental = "0.7"
+# of a bare language such as `de`. Pinned: formatting wraps its compiled data, which is
+# doc-hidden, to keep every decimal of an amount and to keep a missing symbol off stderr.
+icu_experimental = "=0.7.0"
 icu_decimal = "2"
 icu_locale = "2"
+icu_provider = "2"
 # Exact fractions for intermediate results and rates. Already in laravel-rust's tree, through
 # bigdecimal.
 num-bigint = "0.4"

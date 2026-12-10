@@ -20,7 +20,8 @@ pub use error::Error;
 pub use http::VisitorCurrency;
 pub use models::{Conversion, Convert, ExchangeRate, FindRate, Refresh, Refreshed};
 pub use money::{
-    Currency, ExactMoney, IntoCurrency, Money, MoneyColumns, Numeric, Prices, Rounding,
+    Currency, ExactMoney, IntoCurrency, IntoNumeric, Money, MoneyColumns, Numeric, Prices,
+    PricesColumns, Rounding,
 };
 pub use providers::{Ecb, FakeProvider, Fixer, OpenExchangeRates, RateProvider, RateTable};
 pub use service_provider::CurrencyServiceProvider;

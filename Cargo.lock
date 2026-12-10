@@ -1671,6 +1671,7 @@ dependencies = [
  "icu_decimal",
  "icu_experimental",
  "icu_locale",
+ "icu_provider",
  "laravel-rust",
  "num-bigint 0.4.8",
  "num-integer",
