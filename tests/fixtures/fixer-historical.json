@@ -1,0 +1,13 @@
+{
+  "success": true,
+  "historical": true,
+  "date": "2026-12-04",
+  "timestamp": 1796428799,
+  "base": "EUR",
+  "rates": {
+    "GBP": 0.834201,
+    "JPY": 175.11,
+    "USD": 1.08411,
+    "XAU": 0.000412
+  }
+}

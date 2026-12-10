@@ -1,0 +1,17 @@
+{
+  "disclaimer": "Usage subject to terms: https://openexchangerates.org/terms",
+  "license": "https://openexchangerates.org/license",
+  "timestamp": 1796907600,
+  "base": "USD",
+  "rates": {
+    "AED": 3.6725,
+    "BTC": 0.000010642,
+    "EUR": 0.921234,
+    "GBP": 0.768472,
+    "ISK": 126.02,
+    "JPY": 161.195,
+    "KWD": 0.30712,
+    "UGX": 3698.512301,
+    "USD": 1
+  }
+}

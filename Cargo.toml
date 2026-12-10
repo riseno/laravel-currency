@@ -1,0 +1,49 @@
+[package]
+name = "laravel-currency"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Currencies, money and exchange rates for Laravel Rust: an exact Money type in integer minor units, model columns, JSON, validation, locale formatting, stored exchange rates refreshed safely on every server, price lists, the visitor's currency, and Stripe amounts."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/riseno/laravel-currency"
+homepage = "https://packages.atomesh.io/packages/laravel-currency"
+keywords = ["laravel", "money", "currency", "exchange-rates", "stripe"]
+categories = ["web-programming", "finance"]
+publish = false
+exclude = [".env", "*.sqlite*"]
+
+[package.metadata.docs.rs]
+# Models need a database driver to build.
+features = ["minijinja", "stripe", "laravel/database-sqlite"]
+
+[features]
+default = []
+# The `money` filter for MiniJinja views.
+minijinja = ["laravel/minijinja"]
+# Stripe's amounts: zero-decimal currencies, ISK and UGX in hundredths, three-decimal currencies.
+stripe = []
+
+[dependencies]
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database"] }
+# `RateProvider` is a trait object, which `async fn` in traits can't be yet.
+async-trait = "0.1"
+# CLDR's currency formats (symbol, separators, position) for every locale, and the likely region
+# of a bare language such as `de`.
+icu_experimental = "0.7"
+icu_decimal = "2"
+icu_locale = "2"
+# Exact fractions for intermediate results and rates. Already in laravel-rust's tree, through
+# bigdecimal.
+num-bigint = "0.4"
+num-integer = "0.1"
+num-traits = "0.2"
+serde = { version = "1", features = ["derive"] }
+# `raw_value` reads a provider's rates as the digits it sent, never through a float.
+serde_json = { version = "1", features = ["raw_value"] }
+thiserror = "2"
+tracing = "0.1"
+
+[dev-dependencies]
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-sqlite", "minijinja"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
