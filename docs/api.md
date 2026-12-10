@@ -27,7 +27,7 @@ README shows them at work; `docs.rs` has each item's example.
 | Item | Returns | Notes |
 | --- | --- | --- |
 | `Money::of(amount, currency)` | `Result<Money, Error>` | Major units: `"49.99"`, an integer, a `Decimal`. `TooPrecise` past the currency's decimals |
-| `Money::of_minor(amount, currency)` | `Result<Money, Error>` | Minor units |
+| `Money::of_minor(amount, currency)` | `Result<Money, Error>` | Minor units; `Overflow` for `i64::MIN` |
 | `Money::zero(currency)` | `Result<Money, Error>` | |
 | `add(other)`, `subtract(other)` | `Result<Money, Error>` | `CurrencyMismatch`, `Overflow` |
 | `times(n: i64)` | `Result<Money, Error>` | Never rounds |
@@ -45,7 +45,7 @@ README shows them at work; `docs.rs` has each item's example.
 | `format()`, `format_locale(locale)` | `String` | [Formatting](#formatting) |
 | `convert(currency, Rounding)` | `Convert`, awaited for `laravel::Result<Conversion>` | [Exchange rates](#exchange-rates) |
 | `Display` | `49.00 USD`, `5000 JPY`, `-0.05 USD` | For logs and machines |
-| JSON | `{"amount": 4900, "currency": "USD"}` | `amount` must be an integer; the code is read in any case |
+| JSON | `{"amount": 4900, "currency": "USD"}` | `amount` must be an integer in money's range; the code is read in any case |
 
 There are no `+`, `-`, `*`, `<` operators and no `PartialOrd`, `From<f64>` or `Default`.
 
@@ -56,7 +56,7 @@ There are no `+`, `-`, `*`, `<` operators and no `PartialOrd`, `From<f64>` or `D
 | Item | Returns | Notes |
 | --- | --- | --- |
 | `Currency::of(code)` | `Result<Currency, Error>` | Any case; ISO 4217 (165 currencies with minor units, list one of 2026-09-17) or defined |
-| `Currency::define(code, decimals)` | `Result<Currency, Error>` | 3 to 8 capitals or digits, not an ISO code, at most 18 decimals; again with the same decimals returns it |
+| `Currency::define(code, decimals)` | `Result<Currency, Error>` | 3 to 8 capitals or digits, not one of the ISO currencies above (ISO's codes without a minor unit, such as XAU, may be defined), at most 18 decimals; again with the same decimals returns it. A defined code a provider's feed lists (BTC, XAU) gets that provider's rates |
 | `Currency::for_country(code)` | `Option<Currency>` | ISO 3166 alpha-2, from CLDR's region data |
 | `code()`, `decimals()`, `name()`, `is_iso()` | | `name()` is ISO's English name, or the code of a defined currency |
 | `IntoCurrency` | trait | `&str`, `String`, `&String`, `Currency`, `&Currency` |
@@ -94,6 +94,10 @@ rounded until `round`.
 | `multiply(factor)`, `divide(divisor)` | `ExactMoney` | |
 | `round(Rounding)` | `Result<Money, Error>` | The chain's first mistake, `RoundingNecessary`, `Overflow` |
 | `currency()` | `Currency` | |
+
+The chain keeps every digit: a 100-digit factor adds about 100 to the fraction, and each step
+costs more as it grows (100 such steps take about 0.1 s in a release build). Round between
+steps when the factors come from a request.
 
 `Numeric`: what `of`, `multiply` and `divide` take, from `i8`..`i128`, `u8`..`u128`, `isize`,
 `usize`, `&str`, `String`, `&String`, `Decimal`, `&Decimal`. Text is plain decimal (sign, digits,
@@ -148,9 +152,9 @@ A currency CLDR doesn't know (a defined one) shows the locale's digits and its c
 | --- | --- |
 | `rules::currency()` | A currency code, ISO or defined |
 | `.only(["USD", "EUR"])` | Only these |
-| `rules::amount()` | Text or a number in major units, in the currency of the sibling field `currency`; or a money object `{"amount": 4999, "currency": "USD"}` |
+| `rules::amount()` | Text or a number in major units, in the currency of the sibling field `currency`; or a money object `{"amount": 4999, "currency": "USD"}`, in that currency when the field (or `.currency(..)`) names one |
 | `.currency_field("price_currency")` | The currency from another field |
-| `.currency("USD")` | This currency, whatever the input says |
+| `.currency("USD")` | This currency, whatever the input says; a code that isn't a currency fails every value with `UnknownCurrency` |
 | `.min("0.50")`, `.max("10000")` | Limits in major units, inclusive |
 | `.positive()` | Above zero |
 
@@ -162,6 +166,7 @@ A currency CLDR doesn't know (a defined one) shows the locale's digits and its c
 | The :attribute field must be money, such as {"amount": 4999, "currency": "USD"}. |
 | The :attribute field must have at most 2 decimals in USD. |
 | The :attribute field must be more than zero. |
+| The :attribute field must be in :currency. |
 | The :attribute field must be at least :min. / at most :max. |
 
 Missing and blank fields pass (add `required`). An amount whose currency field is missing or
@@ -185,10 +190,15 @@ currency and itself).
 - **Lookup:** providers in order; for each, its last stored date on or before the date, at most
   `CURRENCY_MAX_RATE_AGE` days before; in that date's rates, the published rate, else the inverse
   of one, else a cross rate through a currency both are quoted against. Worked-out rates keep 15
-  significant digits, and conversions multiply by exactly the `value` they return.
+  significant digits, and conversions multiply by exactly the `value` they return. Only rates
+  the table holds count (above zero at 12 decimals, below 10^18), so a row written by hand can't
+  make a price free.
 - **Refresh:** every provider is fetched; a provider's failure is logged and returned after the
-  others are stored. A provider's table is one upsert keyed by `(provider, date, base, quote)`,
-  in key order, in `transaction_with_attempts(5)`.
+  others are stored. A table dated after the date asked for, or after tomorrow for the latest,
+  is the provider's failure. A provider's table is one upsert keyed by
+  `(provider, date, base, quote)`, in key order, in `transaction_with_attempts(5)`; a rate the
+  table can't hold as it is (not above zero at 12 decimals, or 10^18 and more) is left out and
+  logged.
 - **Table** `currency_exchange_rates`: `id`, `provider` (64), `date`, `base` (8), `quote` (8),
   `rate` `decimal(30, 12)`, `created_at`, `updated_at`, unique `(provider, date, base, quote)`.
   Migration `0001_01_02_000001_create_currency_exchange_rates_table`.
@@ -202,21 +212,23 @@ currency and itself).
 | --- | --- | --- | --- | --- |
 | `Ecb::new()` | `ecb` | EUR | nothing | ~30 currencies, working days; daily file, 90-day file, or the history since 1999 for a past date |
 | `OpenExchangeRates::new(app_id)` | `open_exchange_rates` | USD | `OPEN_EXCHANGE_RATES_APP_ID` | `latest.json`, `historical/{date}.json` |
-| `Fixer::new(access_key)` | `fixer` | EUR | `FIXER_ACCESS_KEY` | `.url(..)` / `FIXER_URL`; the free plan is `http://` only |
+| `Fixer::new(access_key)` | `fixer` | EUR | `FIXER_ACCESS_KEY` | `.url(..)` / `FIXER_URL`; the free plan is `http://` only, which sends the key in the clear and lets the rates be changed on the way, so an `http://` `FIXER_URL` needs `FIXER_ALLOW_HTTP=true` |
 | `FakeProvider::new()`, `FakeProvider::named(name)` | `fake` | any | | `.rates(date, base, [(quote, rate)])`, `fail(message)`, `succeed()`, `fetches()`; clones share state |
 
 `RateProvider` (implement with `#[laravel_currency::async_trait]`): `fn name(&self) -> &str`,
 `async fn fetch(&self, date: Option<Date>) -> laravel::Result<RateTable>`.
 `RateTable { date, base, rates: BTreeMap<Currency, Decimal> }`: `RateTable::new(date, base)`,
-`.rate(quote, "1.0855")`. Codes a feed lists that aren't currencies here (BTC, XAU) are skipped,
-and so are rates that aren't above zero.
+`.rate(quote, "1.0855")`, which refuses a rate the table can't hold (not above zero at 12
+decimals, or 10^18 and more). Codes a feed lists that aren't currencies here (BTC, XAU) are
+skipped, and so are rates the table can't hold.
 
 ## The visitor's currency
 
 `VisitorCurrency(pub Currency)`, a handler argument that never rejects: the first currency in
 `CURRENCY_SUPPORTED` (any when empty) of `?currency=` (kept in the session under `currency`
 when the route has one), the session's `currency`, `CF-IPCountry`, `Accept-Language` (by
-weight; each language's region, or its likely region), then `CURRENCY_DEFAULT`.
+weight; each language's region, or its likely region), then `CURRENCY_DEFAULT`, or the first
+supported currency when the default isn't one.
 
 ## Stripe
 
@@ -240,9 +252,10 @@ Feature `stripe`.
 ## Service provider, settings and command
 
 `CurrencyServiceProvider::new()`, `.provider(impl RateProvider)` (given providers replace
-`CURRENCY_PROVIDERS`, in order). It registers the migration, the providers (a boot check fails
-for a provider named without its key), `currency:refresh` daily at 17:00 on every scheduler,
-and the `money` filter.
+`CURRENCY_PROVIDERS`, in order). It registers the migration, the providers, `currency:refresh`
+daily at 17:00 on every scheduler, and the `money` filter. Booting fails for a provider named
+without its key, a `CURRENCY_MAX_RATE_AGE` outside 0 to 3650, and an `http://` `FIXER_URL`
+without `FIXER_ALLOW_HTTP=true`.
 
 | Variable | Default | `CurrencyConfig` field |
 | --- | --- | --- |
@@ -250,11 +263,12 @@ and the `money` filter.
 | `CURRENCY_SUPPORTED` | (any) | `supported` |
 | `CURRENCY_LOCALE` | `en` | `locale` |
 | `CURRENCY_PROVIDERS` | `ecb` | `providers` |
-| `CURRENCY_MAX_RATE_AGE` | `7` (days) | `max_rate_age` |
+| `CURRENCY_MAX_RATE_AGE` | `7` (days, 0 to 3650) | `max_rate_age` |
 | `CURRENCY_CACHE_TTL` | `3600` (seconds) | `cache_ttl` |
 | `OPEN_EXCHANGE_RATES_APP_ID` | | `open_exchange_rates_app_id` |
 | `FIXER_ACCESS_KEY` | | `fixer_access_key` |
 | `FIXER_URL` | `https://data.fixer.io/api` | `fixer_url` |
+| `FIXER_ALLOW_HTTP` | `false` | `fixer_allow_http` |
 
 `currency:refresh [--date=YYYY-MM-DD] [--provider=NAME]` (`RefreshCommand`): prints
 `ecb: stored 29 rates for 2026-12-10.` per provider; exits 1 when one failed.

@@ -159,6 +159,9 @@ assert_eq!(per_token.multiply(12_345).round(Rounding::Up)?.to_string(), "0.19 US
 # Ok::<_, laravel_currency::Error>(())
 ```
 
+The chain keeps every digit, so each step costs a little more than the last. When the factors
+come from a request, round between steps rather than chaining as many as it sends.
+
 ## Store it in a model
 
 ```rust,no_run
@@ -252,7 +255,9 @@ pub struct StoreRefund {
 
 Then `Money::of(&input.price, &input.currency)?` in the handler. `rules::amount()` reads the
 sibling field `currency`; `.currency_field("..")` names another and `.currency("USD")` fixes one.
-Messages say what fits: "The price field must have at most 0 decimals in JPY."
+A money object must be in that currency, so `{"amount": 500000, "currency": "KWD"}` fails
+`rules::amount().currency("USD").max("500")`. Messages say what fits: "The price field must have
+at most 0 decimals in JPY."
 
 ## Convert between currencies
 
@@ -278,6 +283,16 @@ cross rate through its base currency, kept to 15 significant digits, and the con
 exactly the `value` it records. A rate is used for a date when it's the provider's last on or
 before that date, at most `CURRENCY_MAX_RATE_AGE` days (7) older, so a weekend gets Friday's.
 Without one the error is `NoRate`, which says to run `currency:refresh`.
+
+A refresh leaves out a rate the table can't hold as it is: one that isn't above zero at its 12
+decimals (a smaller one would be stored as zero and make every price free), or 10^18 and more.
+A table dated after the date asked for, or after tomorrow for the latest, is the provider's
+failure, so a feed can't set the rates of a day that hasn't come.
+
+The ECB is free, needs no key and answers over https: it's the one to reach for on a free plan.
+Fixer's free plan only answers on `http://`, which sends your access key in the clear and lets
+anyone on the way change the rates you charge by, so the application refuses to start with an
+`http://` `FIXER_URL` unless you also set `FIXER_ALLOW_HTTP=true` to accept that.
 
 ```shell
 laravel currency:refresh                       # the latest, from every provider
@@ -338,8 +353,8 @@ pub async fn show(VisitorCurrency(currency): VisitorCurrency) -> laravel::Result
 It's the first currency the application supports (`CURRENCY_SUPPORTED`, any when empty) of: the
 visitor's choice, `?currency=EUR`, which the session keeps; the session's; the `CF-IPCountry`
 header Cloudflare adds; the regions of the `Accept-Language` header's languages (or a language's
-likely region, so `ja` is Japan's); and `CURRENCY_DEFAULT`. Anyone can send those headers, so
-they only choose what to show.
+likely region, so `ja` is Japan's); and `CURRENCY_DEFAULT`, or the first supported currency when
+the default isn't one. Anyone can send those headers, so they only choose what to show.
 
 ## Charge it with Stripe
 

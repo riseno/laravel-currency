@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 
 use laravel::http::client;
 use laravel::time::civil::Date;
@@ -19,9 +20,17 @@ const API: &str = "https://openexchangerates.org/api";
 ///
 /// assert_eq!(OpenExchangeRates::new("app-id").name(), "open_exchange_rates");
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OpenExchangeRates {
     app_id: String,
+}
+
+impl fmt::Debug for OpenExchangeRates {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenExchangeRates")
+            .field("app_id", &"[redacted]")
+            .finish()
+    }
 }
 
 impl OpenExchangeRates {

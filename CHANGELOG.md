@@ -16,3 +16,7 @@ The first version: currencies, money and exchange rates for Laravel Rust.
 - `VisitorCurrency`, from `?currency=`, the session, `CF-IPCountry` or `Accept-Language`.
 - The `stripe` feature: Stripe's amounts, with its zero-decimal currencies, ISK and UGX, and its
   three-decimal currencies.
+- Refusals that keep prices right: rates the table can't hold (zero, say) are left out and never
+  used, a provider's table dated ahead of today is its failure, a money object in another
+  currency than `rules::amount()` names is invalid, money never holds `i64::MIN`, and Fixer over
+  `http://` needs `FIXER_ALLOW_HTTP=true`. API keys stay out of `Debug` output.

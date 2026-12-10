@@ -167,21 +167,37 @@ impl AmountRule {
         self
     }
 
-    /// The amount in major units and its currency, or the message to reject the field with.
-    fn read(&self, field: &Field<'_>) -> Result<Option<(Ratio, Currency)>, &'static str> {
+    /// The amount in major units and its currency, or the field's rejection.
+    fn read(&self, field: &Field<'_>) -> Result<Option<(Ratio, Currency)>, RuleError> {
         const INVALID: &str = "The :attribute field must be an amount, such as 49.99.";
         let Some(value) = field.value else {
             return Ok(None);
         };
+        // A currency the rule names but that isn't one would check nothing, so it fails instead.
+        let named = match &self.currency {
+            Source::Fixed(code) => Some(Currency::of(code)?),
+            Source::Field(name) => field
+                .get(name)
+                .and_then(InputValue::as_str)
+                .and_then(|code| Currency::of(code).ok()),
+        };
         if value.is_object() {
-            // A money object: minor units and its own currency.
+            // A money object: minor units and a currency, which must be the one the rule names.
             let money = value
                 .get("amount")
                 .and_then(InputValue::as_number)
                 .and_then(|amount| amount.as_i64())
                 .zip(value.get("currency").and_then(InputValue::as_str))
                 .and_then(|(amount, code)| Money::of_minor(amount, code).ok())
-                .ok_or("The :attribute field must be money, such as {\"amount\": 4999, \"currency\": \"USD\"}.")?;
+                .ok_or_else(|| field.reject("The :attribute field must be money, such as {\"amount\": 4999, \"currency\": \"USD\"}."))?;
+            if let Some(named) = named
+                && named != money.currency
+            {
+                return Err(field.reject(
+                    Message::new("The :attribute field must be in :currency.")
+                        .with("currency", named.code()),
+                ));
+            }
             return Ok(Some((
                 money.ratio().scale(-i32::from(money.currency.decimals())),
                 money.currency,
@@ -190,26 +206,18 @@ impl AmountRule {
         let text = match value {
             InputValue::String(text) => text.as_str(),
             InputValue::Number(number) => number.as_str(),
-            _ => return Err(INVALID),
+            _ => return Err(field.reject(INVALID)),
         };
-        let major = Ratio::parse(text).ok_or(INVALID)?;
-        let code = match &self.currency {
-            Source::Fixed(code) => Some(code.as_str()),
-            Source::Field(name) => field.get(name).and_then(InputValue::as_str),
-        };
+        let major = Ratio::parse(text).ok_or_else(|| field.reject(INVALID))?;
         // Without a currency, the currency field's own rules say what's wrong.
-        Ok(code
-            .and_then(|code| Currency::of(code).ok())
-            .map(|currency| (major, currency)))
+        Ok(named.map(|currency| (major, currency)))
     }
 }
 
 impl ValidationRule for AmountRule {
     async fn validate(&self, field: &Field<'_>) -> Result<(), RuleError> {
-        let (major, currency) = match self.read(field) {
-            Ok(Some(read)) => read,
-            Ok(None) => return Ok(()),
-            Err(message) => return Err(field.reject(message)),
+        let Some((major, currency)) = self.read(field)? else {
+            return Ok(());
         };
         let decimals = currency.decimals();
         if major

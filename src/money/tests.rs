@@ -66,6 +66,12 @@ fn bad_input_is_an_error_that_says_what_to_do() {
         Money::of("92233720368547758.07", "USD").unwrap().amount,
         i64::MAX
     );
+    // i64::MIN is outside money's range wherever money comes in, so abs and negate stay exact.
+    assert_eq!(Money::of_minor(i64::MIN, "USD"), Err(Error::Overflow));
+    assert!(
+        serde_json::from_str::<Money>(r#"{"amount":-9223372036854775808,"currency":"USD"}"#)
+            .is_err()
+    );
 }
 
 #[test]

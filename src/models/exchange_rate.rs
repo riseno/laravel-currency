@@ -11,7 +11,7 @@ use laravel::time::{ToSpan, today};
 use serde::{Deserialize, Serialize};
 
 use crate::money::ratio::Ratio;
-use crate::providers::{Providers, RateTable};
+use crate::providers::{Providers, RateTable, failed, storable};
 use crate::{Currency, CurrencyConfig, Error, ExactMoney, IntoCurrency, Money, Rounding};
 
 /// The table rates are stored in, one row per provider, date, base and quote.
@@ -321,15 +321,27 @@ impl IntoFuture for Refresh {
                 }
                 .into());
             }
+            // A table dated after the date asked for, or after today (tomorrow, for a feed dated
+            // in UTC), would rule the lookups of a day it can't know yet.
+            let last = self.date.unwrap_or_else(|| today().saturating_add(1.day()));
             let (mut refreshed, mut failure) = (Vec::new(), None);
             for provider in chosen {
-                match provider.fetch(self.date).await {
+                let fetched = provider.fetch(self.date).await.and_then(|table| {
+                    if table.date > last {
+                        return Err(failed(
+                            provider.name(),
+                            format!("it answered with rates for {}, after {last}", table.date),
+                        ));
+                    }
+                    Ok(table)
+                });
+                match fetched {
                     Ok(table) => {
-                        store(provider.name(), &table).await?;
+                        let rates = store(provider.name(), &table).await?;
                         refreshed.push(Refreshed {
                             provider: provider.name().to_owned(),
                             date: table.date,
-                            rates: table.rates.len(),
+                            rates,
                         });
                     }
                     Err(error) => {
@@ -358,12 +370,20 @@ async fn providers() -> laravel::Result<Inject<Providers>> {
 
 /// Stores a provider's table: one upsert keyed by provider, date, base and quote, in key order,
 /// retried on a deadlock, so any number of servers may store the same table at once. Then
-/// forgets the cached lookups it changed.
-async fn store(provider: &str, table: &RateTable) -> laravel::Result<()> {
+/// forgets the cached lookups it changed. Returns how many rates it stored: a rate the table
+/// can't hold as it is (zero, say, which would convert any amount to nothing) is left out.
+async fn store(provider: &str, table: &RateTable) -> laravel::Result<usize> {
     let now = laravel::now().timestamp();
     let rows: Vec<Values> = table
         .rates
         .iter()
+        .filter(|&(quote, rate)| {
+            let kept = storable(rate);
+            if !kept {
+                tracing::warn!(provider, %quote, %rate, "left out a rate the rates table can't hold");
+            }
+            kept
+        })
         .map(|(quote, rate)| {
             Values::new()
                 .set("provider", provider)
@@ -376,7 +396,7 @@ async fn store(provider: &str, table: &RateTable) -> laravel::Result<()> {
         })
         .collect();
     if rows.is_empty() {
-        return Ok(());
+        return Ok(0);
     }
     db::transaction_with_attempts(5, async |_| {
         db::table(TABLE)
@@ -391,9 +411,9 @@ async fn store(provider: &str, table: &RateTable) -> laravel::Result<()> {
     let max_age = laravel::config().section::<CurrencyConfig>().max_rate_age;
     for days in 0..=max_age {
         // A cache that's down only means the lookups ask the database.
-        let _ = cache::forget(&cache_key(provider, table.date + days.days())).await;
+        let _ = cache::forget(&cache_key(provider, table.date.saturating_add(days.days()))).await;
     }
-    Ok(())
+    Ok(rows.len())
 }
 
 /// A provider's stored rates for the date a lookup on `date` uses.
@@ -455,7 +475,7 @@ async fn stored(
     let latest: Option<Date> = db::table(TABLE)
         .filter(col("provider").eq(provider))
         .filter(col("date").le(date))
-        .filter(col("date").ge(date - config.max_rate_age.days()))
+        .filter(col("date").ge(date.saturating_sub(config.max_rate_age.days())))
         .max("date")
         .await?;
     let Some(latest) = latest else {
@@ -479,7 +499,8 @@ async fn stored(
 }
 
 /// The rate from `base` to `quote` in one provider's rates for a date: published, the inverse of
-/// a published one, or through a currency both are quoted against.
+/// a published one, or through a currency both are quoted against. Only a rate the rates table
+/// holds counts, so a row written by hand or a cache entry can't make one of zero.
 fn rate_between(
     rates: &[(Currency, Currency, Decimal)],
     base: Currency,
@@ -490,6 +511,7 @@ fn rate_between(
             .iter()
             .find(|(b, q, _)| *b == from && *q == to)
             .map(|(_, _, rate)| rate)
+            .filter(|rate| storable(rate) && Ratio::decimal(rate).is_some())
     };
     if let Some(rate) = stored(base, quote) {
         return Some(rate.clone());

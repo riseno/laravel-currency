@@ -184,6 +184,42 @@ async fn deposit(Valid(input): Valid<StoreDeposit>) -> laravel::Result<Json<Mone
     Ok(Json(Money::of(&input.amount, input.currency)?))
 }
 
+#[laravel::input]
+#[validate(anyone)]
+pub struct StoreUsdRefund {
+    #[validate(required, rules::amount().currency("USD").max("500"))]
+    pub amount: Money,
+}
+
+async fn usd_refund(Valid(input): Valid<StoreUsdRefund>) -> Json<Money> {
+    Json(input.amount)
+}
+
+#[laravel::input]
+#[validate(anyone)]
+pub struct StoreCharge {
+    #[validate(required, rules::currency())]
+    pub currency: String,
+    #[validate(required, rules::amount())]
+    pub total: Money,
+}
+
+async fn charge(Valid(input): Valid<StoreCharge>) -> Json<Money> {
+    Json(input.total)
+}
+
+#[laravel::input]
+#[validate(anyone)]
+pub struct StoreDonation {
+    // A typo: no such currency.
+    #[validate(required, rules::amount().currency("USDD").max("100"))]
+    pub amount: String,
+}
+
+async fn donation(Valid(input): Valid<StoreDonation>) -> String {
+    input.amount
+}
+
 async fn shown(VisitorCurrency(currency): VisitorCurrency) -> String {
     currency.code().to_owned()
 }
@@ -205,6 +241,9 @@ fn routes(
                 route.post("/refunds", refund);
                 route.post("/tips", tip);
                 route.post("/deposits", deposit);
+                route.post("/usd-refunds", usd_refund);
+                route.post("/charges", charge);
+                route.post("/donations", donation);
                 route.get("/currency", shown);
             });
             routing.web(|route| {
@@ -298,6 +337,62 @@ async fn amounts_and_currencies_are_validated_with_messages_that_say_what_fits()
         .json(json!({ "amount": { "amount": 500, "currency": "XYZ" } }))
         .await
         .assert_invalid(&["amount"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn money_objects_are_checked_in_the_currency_the_rule_names() {
+    let cluster = cluster_with(1, |builder, _| routes(builder)).await;
+    let app = cluster.app();
+    // 500.000 KWD is "at most 500", but it isn't USD, and it's worth about 1,600 USD.
+    app.post("/api/usd-refunds")
+        .json(json!({ "amount": { "amount": 500_000, "currency": "KWD" } }))
+        .await
+        .assert_invalid_messages(&[("amount", "must be in USD")]);
+    app.post("/api/usd-refunds")
+        .json(json!({ "amount": { "amount": 50_000, "currency": "usd" } }))
+        .await
+        .assert_ok()
+        .assert_json(json!({ "amount": 50_000, "currency": "USD" }));
+    app.post("/api/usd-refunds")
+        .json(json!({ "amount": { "amount": 50_001, "currency": "USD" } }))
+        .await
+        .assert_invalid_messages(&[("amount", "at most 500")]);
+    // A key sent twice is checked as its last value, the one the field gets.
+    app.post("/api/usd-refunds")
+        .header("content-type", "application/json")
+        .body(r#"{"amount": {"amount": 100, "amount": 100000000, "currency": "USD"}}"#)
+        .await
+        .assert_invalid_messages(&[("amount", "at most 500")]);
+    // The sibling `currency` field names the money's currency too.
+    app.post("/api/charges")
+        .json(json!({ "currency": "USD", "total": { "amount": 4900, "currency": "JPY" } }))
+        .await
+        .assert_invalid_messages(&[("total", "must be in USD")]);
+    app.post("/api/charges")
+        .json(json!({ "currency": "usd", "total": { "amount": 4900, "currency": "USD" } }))
+        .await
+        .assert_ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rule_naming_a_currency_that_isnt_one_fails_rather_than_checking_nothing() {
+    let cluster = cluster_with(1, |builder, _| routes(builder)).await;
+    let typo = cluster
+        .app()
+        .post("/api/donations")
+        .json(json!({ "amount": "1000000" }))
+        .await;
+    assert_ne!(typo.status(), 200, "{}", typo.text());
+    assert!(typo.text().contains("USDD"), "{}", typo.text());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_default_currency_the_application_doesnt_support_is_never_the_visitors() {
+    let cluster = cluster_with(1, |builder, _| {
+        routes(builder).with_envs([("CURRENCY_SUPPORTED", "EUR,GBP")])
+    })
+    .await;
+    assert_eq!(cluster.app().get("/currency").await.text(), "EUR");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

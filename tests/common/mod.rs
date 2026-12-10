@@ -15,7 +15,7 @@ use laravel::model::model;
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use laravel::time::civil::{Date, date};
-use laravel_currency::{CurrencyServiceProvider, FakeProvider, Money, Prices};
+use laravel_currency::{CurrencyServiceProvider, FakeProvider, Money, Prices, RateProvider};
 
 laravel::db::migrations!(fn migrations = "tests/migrations");
 
@@ -183,6 +183,17 @@ pub async fn cluster_with(
         (0..n)
             .map(|i| configure_each(configure(url, rates.clone()), i))
             .collect()
+    })
+    .await
+}
+
+/// One instance fetching rates from `provider`, such as one that answers what a hostile feed
+/// would.
+pub async fn cluster_serving(provider: impl RateProvider + Clone) -> Cluster {
+    start(FakeProvider::new(), |url| {
+        vec![base(url).with_providers(move |providers| {
+            providers.add(CurrencyServiceProvider::new().provider(provider.clone()));
+        })]
     })
     .await
 }

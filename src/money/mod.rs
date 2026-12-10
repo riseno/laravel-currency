@@ -48,11 +48,27 @@ use ratio::Ratio;
 /// # Ok::<_, Box<dyn std::error::Error>>(())
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, db::Embed)]
+#[serde(try_from = "Unchecked")]
 pub struct Money {
     /// The amount in the currency's minor units: `4900` is 49.00 USD.
     pub amount: i64,
     /// The currency.
     pub currency: Currency,
+}
+
+/// Money as JSON carries it, before it's checked into money's range.
+#[derive(Deserialize)]
+struct Unchecked {
+    amount: i64,
+    currency: Currency,
+}
+
+impl TryFrom<Unchecked> for Money {
+    type Error = Error;
+
+    fn try_from(json: Unchecked) -> Result<Self, Error> {
+        Self::of_minor(json.amount, json.currency)
+    }
 }
 
 impl Money {
@@ -102,10 +118,11 @@ impl Money {
     ///
     /// # Errors
     ///
-    /// [`Error::UnknownCurrency`].
+    /// [`Error::UnknownCurrency`], and [`Error::Overflow`] for `i64::MIN`, which is outside
+    /// money's `-i64::MAX..=i64::MAX`.
     pub fn of_minor(amount: i64, currency: impl IntoCurrency) -> Result<Self, Error> {
         Ok(Self {
-            amount,
+            amount: fit(i128::from(amount))?,
             currency: currency.into_currency()?,
         })
     }

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 
 use laravel::http::client;
 use laravel::time::civil::Date;
@@ -8,18 +9,28 @@ use serde_json::value::RawValue;
 use super::{RateProvider, RateTable, failed, parse_date};
 
 /// Fixer (fixer.io): about 170 currencies against EUR, with an access key (`FIXER_ACCESS_KEY`).
-/// Its free plan answers on `http://` only, so set `FIXER_URL=http://data.fixer.io/api` for it.
-/// Stored as `fixer`.
+/// Its free plan answers on `http://` only, which sends the key in the clear and lets anyone on
+/// the way change the rates: `FIXER_URL=http://data.fixer.io/api` stops the application starting
+/// unless `FIXER_ALLOW_HTTP=true` accepts that. Stored as `fixer`.
 ///
 /// ```
 /// use laravel_currency::{Fixer, RateProvider};
 ///
 /// assert_eq!(Fixer::new("key").name(), "fixer");
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Fixer {
     access_key: String,
     url: String,
+}
+
+impl fmt::Debug for Fixer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Fixer")
+            .field("access_key", &"[redacted]")
+            .field("url", &self.url)
+            .finish()
+    }
 }
 
 impl Fixer {
@@ -36,10 +47,11 @@ impl Fixer {
         }
     }
 
-    /// The provider on another API address, such as the free plan's `http://data.fixer.io/api`.
+    /// The provider on another API address, such as a proxy's. Over `http://`, as the free plan
+    /// answers, the key travels in the clear and the rates can be changed on the way.
     ///
     /// ```
-    /// let fixer = laravel_currency::Fixer::new("key").url("http://data.fixer.io/api");
+    /// let fixer = laravel_currency::Fixer::new("key").url("https://fixer.internal.example/api");
     /// ```
     #[must_use]
     pub fn url(mut self, url: &str) -> Self {

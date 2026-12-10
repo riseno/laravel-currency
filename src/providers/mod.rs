@@ -116,22 +116,22 @@ impl RateTable {
     ///
     /// # Errors
     ///
-    /// [`Error::UnknownCurrency`], and [`Error::InvalidNumber`] for a rate that isn't a decimal
-    /// above zero.
+    /// [`Error::UnknownCurrency`], and [`Error::InvalidNumber`] for a rate the rates table can't
+    /// hold as it is: one that isn't above zero at 12 decimals, or is 10^18 or more.
     pub fn rate(mut self, quote: &str, rate: &str) -> Result<Self, Error> {
         let quote = Currency::of(quote)?;
-        let value = positive(rate).ok_or_else(|| Error::InvalidNumber {
+        let value = parse_rate(rate).ok_or_else(|| Error::InvalidNumber {
             text: rate.to_owned(),
         })?;
         self.rates.insert(quote, value);
         Ok(self)
     }
 
-    /// Adds the rates whose currencies are known and whose values are decimals above zero, and
-    /// skips the rest, as a provider's feed lists codes such as BTC that aren't currencies here.
+    /// Adds the rates whose currencies are known and that the rates table holds, and skips the
+    /// rest, as a provider's feed lists codes such as BTC that aren't currencies here.
     pub(crate) fn known<'a>(mut self, rates: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
         for (quote, rate) in rates {
-            if let (Ok(quote), Some(value)) = (Currency::of(quote), positive(rate))
+            if let (Ok(quote), Some(value)) = (Currency::of(quote), parse_rate(rate))
                 && quote != self.base
             {
                 self.rates.insert(quote, value);
@@ -141,11 +141,15 @@ impl RateTable {
     }
 }
 
-fn positive(rate: &str) -> Option<Decimal> {
-    rate.trim()
-        .parse::<Decimal>()
-        .ok()
-        .filter(|value| *value > Decimal::from(0))
+fn parse_rate(rate: &str) -> Option<Decimal> {
+    rate.trim().parse::<Decimal>().ok().filter(storable)
+}
+
+/// Whether the rates table holds `rate` as a rate: above zero at its 12 decimals, which
+/// PostgreSQL and MySQL round to (a smaller rate would be stored as zero and convert any amount
+/// to nothing), and below the 10^18 its 18 whole digits hold.
+pub(crate) fn storable(rate: &Decimal) -> bool {
+    rate.round(12) > Decimal::from(0) && *rate < Decimal::from(10_i64.pow(18))
 }
 
 /// The providers rates are fetched from and looked up in: those given to the service provider,
@@ -177,15 +181,20 @@ impl Providers {
                             .clone()
                             .ok_or_else(|| missing("OPEN_EXCHANGE_RATES_APP_ID"))?,
                     )),
-                    "fixer" => Arc::new(
-                        Fixer::new(
-                            config
-                                .fixer_access_key
-                                .clone()
-                                .ok_or_else(|| missing("FIXER_ACCESS_KEY"))?,
-                        )
-                        .url(&config.fixer_url),
-                    ),
+                    "fixer" => {
+                        let key = config
+                            .fixer_access_key
+                            .clone()
+                            .ok_or_else(|| missing("FIXER_ACCESS_KEY"))?;
+                        let url = config.fixer_url.trim();
+                        if url.to_ascii_lowercase().starts_with("http://") && !config.fixer_allow_http {
+                            return Err(Error::Provider {
+                                provider: name.to_owned(),
+                                message: "FIXER_URL is http://, which sends the access key in the clear and lets anyone on the way change the rates: use https:// (a paid plan), the ECB (free, over https), or set FIXER_ALLOW_HTTP=true to accept the risk".to_owned(),
+                            });
+                        }
+                        Arc::new(Fixer::new(key).url(url))
+                    }
                     other => {
                         return Err(Error::Provider {
                             provider: other.to_owned(),
@@ -212,4 +221,53 @@ pub(crate) fn failed(provider: &str, message: impl std::fmt::Display) -> laravel
 pub(crate) fn parse_date(provider: &str, text: &str) -> laravel::Result<Date> {
     text.parse()
         .map_err(|_| failed(provider, format!("`{text}` isn't a date")))
+}
+
+#[cfg(test)]
+mod tests {
+    use laravel::time::civil::date;
+
+    use super::*;
+
+    #[test]
+    fn rates_are_taken_only_when_the_rates_table_holds_them_as_they_are() {
+        let table = || RateTable::new(date(2026, 12, 10), "EUR").unwrap();
+        // Twelve decimals hold 0.000000000001; less is stored as zero, and 10^18 doesn't fit.
+        assert!(table().rate("USD", "0.000000000001").is_ok());
+        assert!(
+            table()
+                .rate("USD", "999999999999999999.999999999999")
+                .is_ok()
+        );
+        for rate in [
+            "0",
+            "-1",
+            "0.0000000000004",
+            "1e-13",
+            "1000000000000000000",
+            "1e400",
+        ] {
+            assert!(
+                matches!(table().rate("USD", rate), Err(Error::InvalidNumber { .. })),
+                "{rate}"
+            );
+            assert!(table().known([("USD", rate)]).rates.is_empty(), "{rate}");
+        }
+    }
+
+    #[test]
+    fn keys_stay_out_of_debug_output() {
+        let config = CurrencyConfig {
+            open_exchange_rates_app_id: Some("oxr-secret".to_owned()),
+            fixer_access_key: Some("fixer-secret".to_owned()),
+            ..CurrencyConfig::default()
+        };
+        let shown = format!(
+            "{config:?} {:?} {:?}",
+            OpenExchangeRates::new("oxr-secret"),
+            Fixer::new("fixer-secret")
+        );
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(shown.contains("[redacted]"), "{shown}");
+    }
 }

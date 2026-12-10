@@ -85,7 +85,9 @@ impl ServiceProvider for CurrencyServiceProvider {
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
-        // A provider named without its key stops the application here, not at the first lookup.
+        // Settings lookups can't use, and a provider named without its key, stop the application
+        // here, not at the first lookup.
+        app.config().section::<CurrencyConfig>().check()?;
         app.resolve::<Providers>().await?;
         Ok(())
     }

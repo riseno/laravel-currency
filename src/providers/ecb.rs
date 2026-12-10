@@ -96,7 +96,10 @@ pub(crate) fn parse(xml: &str, date: Option<Date>) -> laravel::Result<RateTable>
 /// The value of `name='...'` or `name="..."` in a tag.
 fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     let start = tag.find(&format!(" {name}="))? + name.len() + 2;
-    let quote = tag[start..].chars().next()?;
+    let quote = tag[start..]
+        .chars()
+        .next()
+        .filter(|quote| matches!(quote, '\'' | '"'))?;
     let rest = &tag[start + 1..];
     Some(&rest[..rest.find(quote)?])
 }
@@ -128,5 +131,15 @@ mod tests {
         assert_eq!(friday, saturday);
         assert!(parse(HISTORY, Some(date(1990, 1, 1))).is_err());
         assert!(parse("<html>maintenance</html>", None).is_err());
+    }
+
+    #[test]
+    fn an_attribute_quoted_with_anything_but_quotes_is_refused() {
+        for xml in [
+            "<Cube time=\u{e9}2026-12-10\u{e9}><Cube currency='USD' rate='1.0855'/></Cube>",
+            "<Cube time='2026-12-10'><Cube currency='USD' rate=\u{e9}1.0855\u{e9}/></Cube>",
+        ] {
+            assert!(parse(xml, None).is_err(), "{xml}");
+        }
     }
 }

@@ -3,14 +3,18 @@
 
 mod common;
 
-use common::{TODAY, cluster, cluster_of, ecb_rates, money};
-use laravel::db::{self, col};
+use std::sync::{Arc, Mutex};
+
+use common::{TODAY, cluster, cluster_of, cluster_serving, ecb_rates, money};
+use laravel::db::{self, col, values};
 use laravel::http::client;
 use laravel::numeric::Decimal;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
-use laravel::time::civil::date;
-use laravel_currency::{Error, ExchangeRate, FakeProvider, Rounding};
+use laravel::time::civil::{Date, date};
+use laravel_currency::{
+    Currency, Error, ExchangeRate, FakeProvider, RateProvider, RateTable, Rounding,
+};
 
 const TABLE: &str = "currency_exchange_rates";
 
@@ -412,6 +416,26 @@ async fn open_exchange_rates_and_fixer_answers_are_read_and_their_refusals_repor
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_that_cant_be_reached_never_shows_its_key() {
+    let cluster = cluster(1).await;
+    let app = cluster.with_envs(&[
+        ("CURRENCY_PROVIDERS", "open_exchange_rates,fixer"),
+        ("OPEN_EXCHANGE_RATES_APP_ID", "oxr-secret"),
+        ("FIXER_ACCESS_KEY", "fixer-secret"),
+    ]);
+    app.scope(async || {
+        let _http = client::fake()
+            .with("openexchangerates.org/*", client::failed_connection())
+            .with("data.fixer.io/*", client::failed_connection())
+            .prevent_stray_requests();
+        let error = format!("{:?}", ExchangeRate::refresh().await.unwrap_err());
+        assert!(error.contains("openexchangerates.org"), "{error}");
+        assert!(!error.contains("secret"), "{error}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_provider_named_without_its_key_stops_the_application_from_starting() {
     let cluster = cluster(1).await;
     let app = cluster.with_envs(&[("CURRENCY_PROVIDERS", "ecb,open_exchange_rates")]);
@@ -492,4 +516,182 @@ async fn cached_tables_only_speed_lookups_up() {
             assert_eq!(row.unwrap().normalized().to_string(), "1.0999");
         })
         .await;
+}
+
+/// A provider that answers the table the test gives it, as a broken or hostile feed might.
+#[derive(Clone, Default)]
+struct Feed(Arc<Mutex<Option<RateTable>>>);
+
+impl Feed {
+    fn answer(&self, table: RateTable) {
+        *self.0.lock().unwrap() = Some(table);
+    }
+}
+
+#[laravel_currency::async_trait]
+impl RateProvider for Feed {
+    fn name(&self) -> &str {
+        "feed"
+    }
+
+    async fn fetch(&self, _: Option<Date>) -> laravel::Result<RateTable> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the test gave an answer"))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rates_that_would_convert_money_to_nothing_are_never_stored_or_used() {
+    let feed = Feed::default();
+    let cluster = cluster_serving(feed.clone()).await;
+    let mut table = RateTable::new(TODAY, "EUR")
+        .unwrap()
+        .rate("USD", "1.0855")
+        .unwrap();
+    // What `rate()` would refuse, put in the table as a provider of its own can: zero, below
+    // zero, and so small that PostgreSQL's and MySQL's 12 decimals store it as zero.
+    for (quote, rate) in [("JPY", "0"), ("GBP", "-0.83"), ("CHF", "0.0000000000001")] {
+        table
+            .rates
+            .insert(Currency::of(quote).unwrap(), rate.parse().unwrap());
+    }
+    feed.answer(table);
+    cluster
+        .app()
+        .command("currency:refresh")
+        .await
+        .assert_successful();
+    cluster
+        .on(0, async || {
+            // And one stored by hand, as a migration or an admin might.
+            let now = laravel::now().timestamp();
+            db::table(TABLE)
+                .insert(values! {
+                    provider: "feed", date: TODAY, base: "EUR", quote: "ISK", rate: "0",
+                    created_at: now, updated_at: now,
+                })
+                .await
+                .unwrap();
+            for (base, quote) in [
+                ("EUR", "JPY"),
+                ("EUR", "GBP"),
+                ("EUR", "CHF"),
+                ("EUR", "ISK"),
+                ("USD", "JPY"),
+                ("JPY", "EUR"),
+            ] {
+                let converted = money("100", base).convert(quote, Rounding::Up).await;
+                assert!(
+                    converted.as_ref().is_err_and(|error| matches!(
+                        Error::from_laravel(error),
+                        Some(Error::NoRate { .. })
+                    )),
+                    "{base} to {quote}: {converted:?}"
+                );
+            }
+            assert_eq!(
+                money("100", "EUR")
+                    .convert("USD", Rounding::Up)
+                    .await
+                    .unwrap()
+                    .money,
+                money("108.55", "USD")
+            );
+            assert_eq!(stored_rates().await.len(), 2);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tables_dated_after_today_or_the_date_asked_for_are_refused() {
+    let feed = Feed::default();
+    let cluster = cluster_serving(feed.clone()).await;
+    let usd = |day| {
+        RateTable::new(day, "EUR")
+            .unwrap()
+            .rate("USD", "1.0855")
+            .unwrap()
+    };
+    for (asked, answered) in [
+        (None, date(9999, 12, 31)),
+        (None, date(2026, 12, 12)),
+        (Some(date(2026, 12, 4)), date(2026, 12, 5)),
+    ] {
+        feed.answer(usd(answered));
+        cluster
+            .on(0, async || {
+                let refresh = ExchangeRate::refresh();
+                let refresh = match asked {
+                    Some(day) => refresh.on(day),
+                    None => refresh,
+                };
+                let error = refresh.await.unwrap_err();
+                assert!(
+                    matches!(Error::from_laravel(&error), Some(Error::Provider { .. })),
+                    "{answered}: {error}"
+                );
+            })
+            .await;
+    }
+    cluster
+        .on(0, async || {
+            assert!(stored_rates().await.is_empty());
+            // A date at either end of the calendar finds no rate rather than panicking.
+            for day in [Date::MIN, Date::MAX] {
+                assert!(ExchangeRate::find("EUR", "USD").on(day).await.is_err());
+            }
+        })
+        .await;
+    // Tomorrow is today somewhere: a feed dated in UTC may be ahead of the application's day.
+    feed.answer(usd(date(2026, 12, 11)));
+    cluster
+        .app()
+        .command("currency:refresh")
+        .await
+        .assert_successful();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settings_that_break_lookups_or_send_the_fixer_key_in_the_clear_stop_the_application() {
+    let cluster = cluster(1).await;
+    let fixer = [
+        ("CURRENCY_PROVIDERS", "fixer"),
+        ("FIXER_ACCESS_KEY", "fixer-key"),
+    ];
+    let over_http = [
+        fixer[0],
+        fixer[1],
+        ("FIXER_URL", "http://data.fixer.io/api"),
+    ];
+    for (envs, says) in [
+        (
+            &[("CURRENCY_MAX_RATE_AGE", "-1")][..],
+            "CURRENCY_MAX_RATE_AGE",
+        ),
+        (
+            &[("CURRENCY_MAX_RATE_AGE", "10000000")][..],
+            "CURRENCY_MAX_RATE_AGE",
+        ),
+        (&over_http[..], "FIXER_ALLOW_HTTP"),
+    ] {
+        let error = cluster
+            .with_envs(envs)
+            .boot()
+            .await
+            .expect_err("booting should fail")
+            .to_string();
+        assert!(error.contains(says), "{envs:?}: {error}");
+    }
+    let allowed = [
+        over_http[0],
+        over_http[1],
+        over_http[2],
+        ("FIXER_ALLOW_HTTP", "true"),
+    ];
+    cluster.with_envs(&allowed).boot().await.unwrap();
+    cluster.with_envs(&fixer).boot().await.unwrap();
 }

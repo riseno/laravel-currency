@@ -20,7 +20,7 @@ const SESSION_KEY: &str = "currency";
 /// 3. the `CF-IPCountry` header Cloudflare adds, by the country's currency;
 /// 4. the `Accept-Language` header, by the region of each language the browser asks for, or the
 ///    language's likely region (`de` is Germany's);
-/// 5. `CURRENCY_DEFAULT`.
+/// 5. `CURRENCY_DEFAULT`, or the first supported currency when the default isn't one.
 ///
 /// The headers only pick a currency to show; anyone can send them, so never charge by them
 /// without the visitor seeing the price first.
@@ -95,7 +95,8 @@ fn detect(parts: &Parts) -> Currency {
                 .filter_map(|language| Currency::for_country(&region(&language)?))
                 .find(|&currency| supported(currency))
         })
-        .or_else(|| Currency::of(&config.default).ok())
+        .or_else(|| pick(&config.default))
+        .or_else(|| config.supported.iter().find_map(|code| pick(code)))
         .unwrap_or_else(|| Currency::of("USD").expect("USD is a currency"))
 }
 
