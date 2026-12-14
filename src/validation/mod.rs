@@ -229,11 +229,10 @@ impl AmountRule {
                 money.currency,
             )));
         }
-        let text = match value {
-            InputValue::String(text) => text.as_str(),
-            InputValue::Number(number) => number.as_str(),
-            _ => return Err(field.reject(INVALID)),
-        };
+        let text = value
+            .as_str()
+            .or_else(|| value.as_number().map(|number| number.as_str()))
+            .ok_or_else(|| field.reject(INVALID))?;
         let major = Ratio::parse(text).ok_or_else(|| field.reject(INVALID))?;
         // Without a currency, the currency field's own rules say what's wrong.
         Ok(named.map(|currency| (major, currency)))

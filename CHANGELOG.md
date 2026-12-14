@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1
+
+Released on 2026-12-14.
+
+- The money validation rule reads input through `InputValue`'s accessor methods instead of matching its variants, so it builds on `laravel-rust` 0.3.0 and on the 0.x branch, where `InputValue` is opaque. It validates exactly as before.
+
 ## 0.1.0
 
 Released 2026-12-10.
