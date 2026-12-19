@@ -1,6 +1,6 @@
 [package]
 name = "laravel-currency"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Currencies, money and exchange rates for Laravel Rust: an exact Money type in integer minor units, model columns, JSON, validation, locale formatting, stored exchange rates refreshed safely across servers, price lists, the visitor's currency, and Stripe amounts."
@@ -24,7 +24,7 @@ minijinja = ["laravel/minijinja"]
 stripe = []
 
 [dependencies]
-laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database"] }
+laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database"] }
 # `RateProvider` is a trait object, which `async fn` in traits can't be yet.
 async-trait = "0.1"
 # CLDR's currency formats (symbol, separators, position) for every locale, and the likely region
@@ -46,5 +46,5 @@ thiserror = "2"
 tracing = "0.1"
 
 [dev-dependencies]
-laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-sqlite", "minijinja"] }
+laravel = { package = "laravel-rust", version = "=0.4.0", default-features = false, features = ["database-sqlite", "minijinja"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

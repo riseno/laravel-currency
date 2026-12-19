@@ -303,7 +303,7 @@ impl ValidationRule for AmountRule {
 
 impl Project for Currency {
     fn project<'a>(&'a self, _: Option<&'a InputValue>, _: &ProjectContext) -> Decoded<'a> {
-        Decoded::String(self.code().to_owned())
+        Decoded::String(self.code().into())
     }
 }
 

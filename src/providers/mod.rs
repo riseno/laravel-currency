@@ -145,11 +145,12 @@ fn parse_rate(rate: &str) -> Option<Decimal> {
     rate.trim().parse::<Decimal>().ok().filter(storable)
 }
 
-/// Whether the rates table holds `rate` as a rate: above zero at the 12 decimals it keeps (a
-/// smaller rate would be kept as zero and convert any amount to nothing), and below 10^18.
+/// Whether the rates table holds `rate` as a rate: above zero at the 12 decimals it keeps, which
+/// round half-even, so above half of the last one (a smaller rate would be kept as zero and
+/// convert any amount to nothing), and below 10^18.
 pub(crate) fn storable(rate: &Decimal) -> bool {
-    rate.round(i64::from(crate::models::DECIMALS)) > Decimal::from(0)
-        && *rate < Decimal::from(10_i64.pow(18))
+    let half_a_decimal: Decimal = "0.0000000000005".parse().expect("a decimal");
+    *rate > half_a_decimal && *rate < Decimal::from(10_i64.pow(18))
 }
 
 /// The providers rates are fetched from and looked up in: those given to the service provider,
@@ -257,6 +258,7 @@ mod tests {
             "0",
             "-1",
             "0.0000000000004",
+            "0.0000000000005",
             "1e-13",
             "1000000000000000000",
             "1e400",

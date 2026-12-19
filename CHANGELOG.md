@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0
+
+Released on 2026-12-19.
+
+- Support for `laravel-rust` 0.4.0, which this version requires (`=0.4.0`). Use 0.1.1 with `laravel-rust` 0.3.
+- Forced by 0.4.0: `Decoded::String` takes a `Box<str>`, so the money validation rule's projection converts with `.into()`. `Decimal::round` now rounds halves away from zero, so the check that refuses a rate the table would keep as zero compares against half of the last stored decimal instead; a rate of exactly 5e-13 is still refused, as before.
+- No change to the package's own API.
+
 ## 0.1.1
 
 Released on 2026-12-14.
