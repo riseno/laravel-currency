@@ -10,7 +10,7 @@ repository = "https://github.com/riseno/laravel-currency"
 homepage = "https://packages.atomesh.io/packages/laravel-currency"
 keywords = ["laravel", "money", "currency", "exchange-rates", "stripe"]
 categories = ["web-programming", "finance"]
-exclude = [".env", "*.sqlite*"]
+exclude = [".cargo", ".env", "*.sqlite*"]
 
 [package.metadata.docs.rs]
 # Models need a database driver to build.

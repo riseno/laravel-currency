@@ -6,6 +6,7 @@ Released on 2026-12-19.
 
 - Support for `laravel-rust` 0.4.0, which this version requires (`=0.4.0`). Use 0.1.1 with `laravel-rust` 0.3.
 - Forced by 0.4.0: `Decoded::String` takes a `Box<str>`, so the money validation rule's projection converts with `.into()`. `Decimal::round` now rounds halves away from zero, so the check that refuses a rate the table would keep as zero compares against half of the last stored decimal instead; a rate of exactly 5e-13 is still refused, as before.
+- The tests run with `RUST_MIN_STACK=4194304` (`.cargo/config.toml`, not in the package): in a debug build `schedule:run` uses about twice the stack on `laravel-rust` 0.4.0 and overflowed a 2 MB test thread on PostgreSQL and MySQL. Nothing in the package changes.
 - No change to the package's own API.
 
 ## 0.1.1
