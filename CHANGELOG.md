@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+
+Released on 2026-12-23.
+
+- Support for `laravel-rust` 0.5.0, which this version requires (`=0.5.0`). Use 0.2.0 with `laravel-rust` 0.4.
+- Nothing in the package's code or API changed: 0.5.0 forced no change here. The one write outside a transaction that could run twice after a dropped connection doesn't exist: the rates are stored by an upsert inside a transaction, so a repeat changes nothing.
+- The tests no longer need `RUST_MIN_STACK=4194304`: 0.5.0 keeps `schedule:run`'s futures off the stack, so `.cargo/config.toml` is gone and the suite passes on a 2 MB test thread on SQLite, PostgreSQL and MySQL.
+
 ## 0.2.0
 
 Released on 2026-12-19.
