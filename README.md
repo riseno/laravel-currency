@@ -53,12 +53,12 @@ price.to_stripe_amount()?;                                    // with the `strip
 
 ## Install
 
-Requirements: Rust 1.99 and `laravel-rust` 0.5.0. PostgreSQL, MySQL and SQLite all store money
-and rates exactly. Version 0.2 is for `laravel-rust` 0.4, and version 0.1 for 0.3.
+Requirements: Rust 1.99 and `laravel-rust` 0.7.0. PostgreSQL, MySQL and SQLite all store money
+and rates exactly. Version 0.3 is for `laravel-rust` 0.5, version 0.2 for 0.4, and version 0.1 for 0.3.
 
 ```toml
 [dependencies]
-laravel-currency = { version = "0.3", features = ["minijinja"] } # and "stripe" if you take payments
+laravel-currency = { version = "0.4", features = ["minijinja"] } # and "stripe" if you take payments
 ```
 
 Register the provider, then run `migrate` and, once, `currency:refresh`:

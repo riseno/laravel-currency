@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0
+
+Released on 2026-12-27.
+
+- Support for `laravel-rust` 0.7.0, which this version requires (`=0.7.0`). Use 0.3.0 with `laravel-rust` 0.5.
+- Nothing in the package's code or API changed: 0.6.0 and 0.7.0 forced no change here.
+
 ## 0.3.0
 
 Released on 2026-12-23.
